@@ -352,7 +352,7 @@ class ResendEmailBridge:
         base_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dispatch an email via Resend's /emails endpoint without leaking credentials."""
-        resolved_key = (api_key or os.getenv("RESEND_API_KEY", "")).strip()
+        resolved_key = (api_key or os.environ.get("RESEND_API_KEY", "")).strip()
         if not resolved_key:
             return {"status": "unconfigured", "provider": "resend"}
 
@@ -366,7 +366,7 @@ class ResendEmailBridge:
             or "VulnFlow Security <onboarding@resend.dev>"
         )
         endpoint = (
-            base_url or os.getenv("RESEND_API_BASE_URL", "https://api.resend.com")
+            base_url or os.environ.get("RESEND_API_BASE_URL", "https://api.resend.com")
         ).rstrip("/") + "/emails"
 
         payload: Dict[str, Any] = {
