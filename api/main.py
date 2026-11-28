@@ -419,8 +419,8 @@ except ImportError:
                             target_file = _UI_DIST / "index.html"
 
                         if target_file.is_file():
-                            ctype, _ = mimetypes.guess_type(str(target_file))
-                            content_type = ctype or "application/octet-stream"
+                            guessed_type, _ = mimetypes.guess_type(str(target_file))
+                            content_type = guessed_type or "application/octet-stream"
                             if target_file.suffix == ".html":
                                 content_type = "text/html; charset=utf-8"
                             content_bytes = target_file.read_bytes()
