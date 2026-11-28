@@ -445,9 +445,18 @@ def test_api_email_action_http_endpoints(
         assert gate.is_approved("PLAN-http-1", repo_path=str(repo_dir)) is True
 
 
+@pytest.mark.parametrize(
+    ("head_ref", "ref_name"),
+    [
+        pytest.param(None, "feat/auth-fix", id="push"),
+        pytest.param("feat/auth-fix", "42/merge", id="pull-request"),
+    ],
+)
 def test_split_github_actions_and_remote_api_workflow_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    head_ref: str | None,
+    ref_name: str,
 ) -> None:
     """Option A: CI runner embeds owner/repo slug; remote API server records decision and triggers GitHub workflow_dispatch."""
     monkeypatch.chdir(tmp_path)
@@ -456,9 +465,14 @@ def test_split_github_actions_and_remote_api_workflow_dispatch(
     monkeypatch.setenv("VULNFLOW_UI_BASE_URL", "https://api.vulnflow.example")
     monkeypatch.setenv("VULNFLOW_APPROVAL_SIGNING_SECRET", "split-hmac-secret")
     monkeypatch.setenv("GITHUB_REPOSITORY", "acme/payments-api")
-    monkeypatch.setenv("GITHUB_REF_NAME", "feat/auth-fix")
+    if head_ref is None:
+        monkeypatch.delenv("GITHUB_HEAD_REF", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_HEAD_REF", head_ref)
+    monkeypatch.setenv("GITHUB_REF_NAME", ref_name)
     monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_WORKFLOW", "vulnflow.yml")
     monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_REF", "main")
+    monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_INCLUDE_INPUTS", "false")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_testtoken1234567890abcdefghijklmnop")
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
