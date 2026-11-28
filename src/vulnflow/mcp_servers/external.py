@@ -202,6 +202,72 @@ class GitHubMCPBridge:
 
         return None
 
+    def trigger_workflow_dispatch(
+        self,
+        owner: str,
+        repo: str,
+        workflow_id: str,
+        ref: str = "main",
+        inputs: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Trigger a GitHub Actions workflow_dispatch event to resume a CI remediation run."""
+        token = (
+            self.token
+            or os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
+            or os.getenv("GITHUB_TOKEN")
+            or os.getenv("GH_TOKEN")
+        )
+        if not token:
+            return {"status": "unconfigured", "reason": "missing_github_token"}
+        if not workflow_id:
+            return {"status": "unconfigured", "reason": "missing_workflow_id"}
+
+        api_url = (
+            f"https://api.github.com/repos/{owner}/{repo}"
+            f"/actions/workflows/{workflow_id}/dispatches"
+        )
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json",
+            "Content-Type": "application/json",
+            "User-Agent": "VulnFlow-MCP-Bridge",
+        }
+        body: Dict[str, Any] = {"ref": ref or "main"}
+        if inputs:
+            body["inputs"] = {str(k): str(v) for k, v in inputs.items()}
+
+        req = urllib.request.Request(
+            api_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                return {
+                    "status": "dispatched",
+                    "status_code": resp.getcode(),
+                    "repository": f"{owner}/{repo}",
+                    "workflow_id": workflow_id,
+                    "ref": ref or "main",
+                }
+        except urllib.error.HTTPError as exc:
+            err_msg = exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
+            logger.warning("GitHub workflow_dispatch failed (HTTP %d): %s", exc.code, err_msg)
+            return {
+                "status": "failed",
+                "status_code": exc.code,
+                "error": f"HTTP {exc.code}",
+                "repository": f"{owner}/{repo}",
+            }
+        except Exception as exc:
+            logger.warning("GitHub workflow_dispatch error: %s", exc)
+            return {
+                "status": "failed",
+                "error": exc.__class__.__name__,
+                "repository": f"{owner}/{repo}",
+            }
+
 
 class JiraMCPBridge:
     """
@@ -264,6 +330,95 @@ class JiraMCPBridge:
         return None
 
 
+class ResendEmailBridge:
+    """Sends HTML/plain-text transactional emails through the Resend REST API."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    @staticmethod
+    def is_configured() -> bool:
+        return bool(os.getenv("RESEND_API_KEY", "").strip())
+
+    def send_email(
+        self,
+        *,
+        to: List[str],
+        subject: str,
+        html: str,
+        text: Optional[str] = None,
+        from_email: Optional[str] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch an email via Resend's /emails endpoint without leaking credentials."""
+        resolved_key = (api_key or os.getenv("RESEND_API_KEY", "")).strip()
+        if not resolved_key:
+            return {"status": "unconfigured", "provider": "resend"}
+
+        recipients = [addr.strip() for addr in to if addr and addr.strip()]
+        if not recipients:
+            return {"status": "skipped", "provider": "resend", "reason": "no_recipients"}
+
+        sender = (
+            from_email
+            or os.getenv("RESEND_FROM_EMAIL", "").strip()
+            or "VulnFlow Security <onboarding@resend.dev>"
+        )
+        endpoint = (
+            base_url or os.getenv("RESEND_API_BASE_URL", "https://api.resend.com")
+        ).rstrip("/") + "/emails"
+
+        payload: Dict[str, Any] = {
+            "from": sender,
+            "to": recipients,
+            "subject": subject,
+            "html": html,
+        }
+        if text:
+            payload["text"] = text
+
+        headers = {
+            "Authorization": f"Bearer {resolved_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "VulnFlow-Resend-Bridge/1.0",
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+                return {
+                    "status": "sent",
+                    "provider": "resend",
+                    "id": data.get("id"),
+                    "recipients": recipients,
+                }
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
+            logger.warning("Resend email failed (HTTP %d): %s", exc.code, err_body)
+            return {
+                "status": "failed",
+                "provider": "resend",
+                "status_code": exc.code,
+                "error": f"HTTP {exc.code}",
+                "recipients": recipients,
+            }
+        except Exception as exc:
+            logger.warning("Resend email delivery error: %s", exc)
+            return {
+                "status": "failed",
+                "provider": "resend",
+                "error": exc.__class__.__name__,
+                "recipients": recipients,
+            }
+
+
 # Global bridge instances
 github_mcp_bridge = GitHubMCPBridge()
 jira_mcp_bridge = JiraMCPBridge()
+resend_email_bridge = ResendEmailBridge()
