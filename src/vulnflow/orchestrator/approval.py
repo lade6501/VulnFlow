@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from vulnflow.contracts.remediation_plan import RemediationPlan
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.core.approval_tokens import is_remote_repo_slug
 from vulnflow.observability.audit_log import audit_logger
 from vulnflow.store.supabase_store import SupabaseStore, log_or_raise
 
@@ -36,6 +37,9 @@ class ApprovalGate:
 
     def _resolve_persistence_file(self, repo_path: Optional[str] = None) -> Path:
         if repo_path:
+            if is_remote_repo_slug(repo_path):
+                slug = repo_path.strip().replace("/", "_")
+                return Path(".vulnflow") / "remote_approvals" / f"{slug}.json"
             p = Path(repo_path) / ".vulnflow" / "approvals.json"
             return p
         return self._persistence_file

@@ -20,7 +20,12 @@ for _p in (str(_SRC_DIR), str(_REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from api.routes.approvals import list_pending_approvals, submit_approval
+from api.routes.approvals import (
+    execute_email_action,
+    list_pending_approvals,
+    render_email_action_confirmation_html,
+    submit_approval,
+)
 from api.routes.graph import get_graph_data
 from api.routes.runs import (
     RunQueueFull,
@@ -141,6 +146,50 @@ try:
         return PendingApprovalListResponse(
             plans=list_pending_approvals(repo_path=repo_path)
         )
+
+    @app.get("/api/approvals/email-action")
+    def api_email_action_form(token: str = "") -> Any:
+        from fastapi.responses import HTMLResponse
+
+        status_code, html_body = render_email_action_confirmation_html(token)
+        return HTMLResponse(content=html_body, status_code=status_code)
+
+    @app.post("/api/approvals/email-action")
+    async def api_email_action_submit(request: Request) -> Any:
+        from urllib.parse import parse_qs
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        try:
+            raw = await _bounded_request_body(request)
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+        ctype = request.headers.get("content-type", "").lower()
+        if "application/json" in ctype:
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            token = str(body.get("token", ""))
+            decision = body.get("decision")
+            selected = body.get("plan_ids") or body.get("selected_plan_ids")
+            reason = body.get("reason")
+        else:
+            form = parse_qs(raw.decode("utf-8", errors="replace"))
+            token = form.get("token", [""])[0]
+            decision = form.get("decision", [None])[0]
+            selected = form.get("plan_id") or None
+            reason = form.get("reason", [None])[0]
+
+        status_code, data, html_body = execute_email_action(
+            token=token,
+            decision=decision,
+            selected_plan_ids=list(selected) if selected else None,
+            reason=reason,
+        )
+        if "application/json" in request.headers.get("accept", "").lower() or "application/json" in ctype:
+            return JSONResponse(content=data, status_code=status_code)
+        return HTMLResponse(content=html_body, status_code=status_code)
 
     @app.post("/api/approvals/{plan_id}", response_model=ApprovalDecisionResponse)
     def api_approval(
@@ -290,6 +339,40 @@ except ImportError:
                         )
                     )
                     await self._send_json(send, 200, approvals)
+                elif path == "/api/approvals/email-action" and method == "GET":
+                    token = params.get("token", [""])[0]
+                    status_code, html_body = render_email_action_confirmation_html(token)
+                    await self._send_response(
+                        send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                    )
+                elif path == "/api/approvals/email-action" and method == "POST":
+                    headers = self._headers(scope)
+                    raw = await self._read_body(receive)
+                    ctype = headers.get("content-type", "").lower()
+                    if "application/json" in ctype:
+                        body = json.loads(raw.decode("utf-8") or "{}")
+                        token = str(body.get("token", ""))
+                        decision = body.get("decision")
+                        selected = body.get("plan_ids") or body.get("selected_plan_ids")
+                        reason = body.get("reason")
+                    else:
+                        form = parse_qs(raw.decode("utf-8", errors="replace"))
+                        token = form.get("token", [""])[0]
+                        decision = form.get("decision", [None])[0]
+                        selected = form.get("plan_id") or None
+                        reason = form.get("reason", [None])[0]
+                    status_code, data, html_body = execute_email_action(
+                        token=token,
+                        decision=decision,
+                        selected_plan_ids=list(selected) if selected else None,
+                        reason=reason,
+                    )
+                    if "application/json" in headers.get("accept", "").lower() or "application/json" in ctype:
+                        await self._send_json(send, status_code, data)
+                    else:
+                        await self._send_response(
+                            send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                        )
                 elif path.startswith("/api/approvals/") and method == "POST":
                     if not mutation_authorized(self._headers(scope)):
                         await self._send_json(send, 401, {"error": "Unauthorized"})

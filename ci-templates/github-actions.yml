@@ -19,6 +19,14 @@ on:
           - pr
           - report
           - dry-run
+      run_id:
+        description: 'Optional VulnFlow run ID to resume after approval'
+        required: false
+        default: ''
+      plan_ids:
+        description: 'Optional comma-separated approved plan IDs'
+        required: false
+        default: ''
 
 jobs:
   vulnflow-remediate:
@@ -61,6 +69,13 @@ jobs:
           VULNFLOW_REPOSITORY: ${{ github.repository }}
           VULNFLOW_ORG_SLUG: ${{ secrets.VULNFLOW_ORG_SLUG || github.repository_owner }}
           VULNFLOW_SUPABASE_REQUIRED: 'false'
+          # Optional Resend Email Approval Digests
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
+          VULNFLOW_NOTIFY_EMAILS: ${{ secrets.VULNFLOW_NOTIFY_EMAILS }}
+          VULNFLOW_NOTIFY_CHANNELS: ${{ secrets.VULNFLOW_NOTIFY_CHANNELS || 'email' }}
+          VULNFLOW_UI_BASE_URL: ${{ secrets.VULNFLOW_UI_BASE_URL }}
+          VULNFLOW_APPROVAL_SIGNING_SECRET: ${{ secrets.VULNFLOW_APPROVAL_SIGNING_SECRET }}
         run: |
           python3 -m pip install -e .
           python3 -m vulnflow.cli analyze \

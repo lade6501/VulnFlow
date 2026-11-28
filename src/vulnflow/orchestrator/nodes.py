@@ -606,20 +606,35 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
 
         # Dispatch a single consolidated digest notification for the run instead of spamming individual pings
         if newly_requested or approved:
-            notify_server.send_run_digest(
-                run_id=state.run_id,
-                repo=state.repo_path,
-                approved_plans=[p.to_dict() for p in approved],
-                pending_plans=[p.to_dict() for p in newly_requested],
-            )
-            state.append_audit(
-                "DIGEST_NOTIFICATION_SENT",
-                "notify_server",
-                {
-                    "approved_count": len(approved),
-                    "pending_count": len(newly_requested),
-                },
-            )
+            try:
+                digest_res = notify_server.send_run_digest(
+                    run_id=state.run_id,
+                    repo=state.repo_path,
+                    approved_plans=[p.to_dict() for p in approved],
+                    pending_plans=[p.to_dict() for p in newly_requested],
+                    channel=os.getenv("VULNFLOW_NOTIFY_CHANNELS", "auto"),
+                )
+                state.append_audit(
+                    "DIGEST_NOTIFICATION_SENT",
+                    "notify_server",
+                    {
+                        "approved_count": len(approved),
+                        "pending_count": len(newly_requested),
+                        "channel": digest_res.get("channel"),
+                        "email_delivery": digest_res.get("email_delivery"),
+                    },
+                )
+            except Exception as notify_exc:
+                logger.warning("Failed to dispatch digest notification: %s", notify_exc)
+                state.append_audit(
+                    "DIGEST_NOTIFICATION_FAILED",
+                    "notify_server",
+                    {
+                        "approved_count": len(approved),
+                        "pending_count": len(newly_requested),
+                        "error": str(notify_exc),
+                    },
+                )
 
         state.approved_plans = approved
         state.rejected_plans = rejected

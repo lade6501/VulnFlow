@@ -65,6 +65,38 @@ inputs:
     description: 'Organization slug for Supabase tenancy'
     required: false
     default: ''
+  approver-groups:
+    description: 'Comma-separated required approver groups (e.g. security,product-owner,vp)'
+    required: false
+    default: ''
+  resend-api-key:
+    description: 'Resend API key for HTML approval digest emails'
+    required: false
+    default: ''
+  resend-from-email:
+    description: 'Sender email address for Resend notifications'
+    required: false
+    default: ''
+  notify-emails:
+    description: 'Comma-separated recipient emails for approval digests'
+    required: false
+    default: ''
+  notify-group-emails:
+    description: 'Optional group=email mapping (e.g. security=sec@corp.com,vp=vp@corp.com)'
+    required: false
+    default: ''
+  notify-channels:
+    description: 'Notification channels (e.g. email)'
+    required: false
+    default: ''
+  ui-base-url:
+    description: 'Public URL of the remote VulnFlow API/UI server used in email links'
+    required: false
+    default: ''
+  approval-signing-secret:
+    description: 'Shared HMAC secret used to sign Gmail approval confirmation links'
+    required: false
+    default: ''
 
 outputs:
   exit-code:
@@ -101,6 +133,14 @@ runs:
         VULNFLOW_SUPABASE_REQUIRED: ${{ inputs.supabase-required }}
         VULNFLOW_ORG_SLUG: ${{ inputs.org-slug }}
         VULNFLOW_REPOSITORY: ${{ github.repository }}
+        VULNFLOW_APPROVER_GROUPS: ${{ inputs.approver-groups || env.VULNFLOW_APPROVER_GROUPS }}
+        RESEND_API_KEY: ${{ inputs.resend-api-key || env.RESEND_API_KEY }}
+        RESEND_FROM_EMAIL: ${{ inputs.resend-from-email || env.RESEND_FROM_EMAIL }}
+        VULNFLOW_NOTIFY_EMAILS: ${{ inputs.notify-emails || env.VULNFLOW_NOTIFY_EMAILS }}
+        VULNFLOW_NOTIFY_GROUP_EMAILS: ${{ inputs.notify-group-emails || env.VULNFLOW_NOTIFY_GROUP_EMAILS }}
+        VULNFLOW_NOTIFY_CHANNELS: ${{ inputs.notify-channels || env.VULNFLOW_NOTIFY_CHANNELS }}
+        VULNFLOW_UI_BASE_URL: ${{ inputs.ui-base-url || env.VULNFLOW_UI_BASE_URL }}
+        VULNFLOW_APPROVAL_SIGNING_SECRET: ${{ inputs.approval-signing-secret || env.VULNFLOW_APPROVAL_SIGNING_SECRET }}
       run: |
         ARGS="--report ${{ inputs.report }} --repo ${{ inputs.repo-path }} --mode ${{ inputs.mode }} --scanner ${{ inputs.scanner }} --output ${{ inputs.output }} --format ${{ inputs.format }}"
         if [ "${{ inputs.auto-approve }}" = "true" ]; then
