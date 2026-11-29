@@ -18,7 +18,6 @@ from unittest.mock import patch
 import pytest
 
 from api.routes.runs import get_run, list_runs
-from vulnflow.adapters.input.trivy import TrivyAdapter
 from vulnflow.cli import main as cli_main
 from vulnflow.contracts.approval import ApprovalStatus
 from vulnflow.contracts.remediation_plan import (
@@ -296,32 +295,35 @@ def test_merged_pr_sync_marks_approval_consumed_and_plan_merged(tmp_path: Path) 
 def test_merged_pr_with_finding_still_present_creates_new_pending_and_failed_verify(
     tmp_path: Path,
 ) -> None:
+    from vulnflow.orchestrator.nodes import (
+        dedupe_node,
+        ingest_node,
+        plan_node,
+        policy_node,
+        rootcause_node,
+    )
+
     work, remote, base_sha = _init_repo_with_remote(tmp_path)
     gate = ApprovalGate(persistence_file=work / ".vulnflow" / "approvals.json")
     bridge = FakeGitHubBridge(remote_repo=remote, default_sha=base_sha)
     git_srv = GitServer()
 
     baseline = Path(__file__).resolve().parents[2] / "data/fixtures/sample_trivy_report.json"
-    initial_findings = TrivyAdapter().parse_file(str(baseline), repo=str(work))
 
-    # Build a plan matching sample_trivy_report.json, approve it, and link an already-merged PR.
-    plan = RemediationPlan(
-        id="PLAN-old",
-        finding_ids=[initial_findings[0].id],
-        root_cause_id="PKG-npm:lodash",
-        target_package="npm:lodash",
-        target_version="4.17.21",
-        action=RemediationAction.BUMP,
-        risk_tier=RiskTier.AUTO,
-        requires_approval=False,
-        policy_result=PolicyResult(status="approved", rule_matched=">=4.17.21"),
-        evidence=[
-            {"cve": "CVE-2021-23337", "aliases": ["CVE-2021-23337"]},
-            {"cve": "CVE-2020-8203", "aliases": ["CVE-2020-8203"]},
-        ],
+    # Generate the exact plan using the real pipeline stages so fingerprint matches across environments.
+    seed_state = VulnFlowState(
+        run_id="RUN-old",
+        repo_path=str(work),
+        report_path=str(baseline),
+        scanner="trivy",
+        mode="pr",
+        ecosystem="npm",
     )
+    with patch("vulnflow.agents.planner.default_planner_agent.enable_llm", False):
+        for fn in (ingest_node, dedupe_node, rootcause_node, policy_node, plan_node):
+            seed_state = fn(seed_state)
+    plan = seed_state.plans[0]
     assign_plan_identity(plan, repo_id="acme/demo")
-    seed_state = VulnFlowState(run_id="RUN-old", repo_path=str(work), ecosystem="npm", plans=[plan])
     claimed = gate.resolve_plan(seed_state, plan)
     old_req_id = claimed["approval_request_id"]
     gate.record_decision(plan.id, approved=True, reviewer="alice@corp.internal", repo_path=str(work))
