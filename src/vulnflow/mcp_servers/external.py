@@ -10,11 +10,28 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("vulnflow.mcp_servers.external")
+
+
+class GitHubBridgeError(RuntimeError):
+    """Typed error raised when GitHub API operations fail with an unrecoverable error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
 
 
 class ExternalMCPClient:
@@ -139,6 +156,230 @@ class GitHubMCPBridge:
                 env={"GITHUB_PERSONAL_ACCESS_TOKEN": self.token},
             )
 
+    def is_configured(self) -> bool:
+        """Return whether GitHub credentials are configured for API calls."""
+        return bool(self.token)
+
+    def _github_request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        retries: int = 2,
+    ) -> tuple[int, Any]:
+        """Execute one GitHub REST API request with bounded retries on transient failures."""
+        if not self.token:
+            raise GitHubBridgeError("GitHub credentials are not configured", status_code=401)
+        api_url = f"https://api.github.com{path}"
+        headers = {
+            "Authorization": f"token {self.token}",
+            "Accept": "application/vnd.github.v3+json",
+            "Content-Type": "application/json",
+            "User-Agent": "VulnFlow-MCP-Bridge",
+        }
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        last_exc: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(api_url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    raw = resp.read().decode("utf-8")
+                    parsed = json.loads(raw) if raw else {}
+                    return int(resp.getcode() or 200), parsed
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
+                try:
+                    parsed_err: Any = json.loads(err_body) if err_body else {}
+                except json.JSONDecodeError:
+                    parsed_err = {"message": err_body}
+                if exc.code in (404, 422):
+                    return exc.code, parsed_err
+                retryable = exc.code in (429, 502, 503, 504)
+                last_exc = GitHubBridgeError(
+                    f"GitHub API {method} {path} failed (HTTP {exc.code})",
+                    status_code=exc.code,
+                    retryable=retryable,
+                )
+                if retryable and attempt < retries:
+                    time.sleep(0.1 * (2**attempt))
+                    continue
+                raise last_exc from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = GitHubBridgeError(
+                    f"GitHub API {method} {path} network error: {exc.__class__.__name__}",
+                    retryable=True,
+                )
+                if attempt < retries:
+                    time.sleep(0.1 * (2**attempt))
+                    continue
+                raise last_exc from exc
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _normalize_pr(pr: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize GitHub PR REST payload into VulnFlow's PR summary shape."""
+        raw_head = pr.get("head")
+        head: Dict[str, Any] = raw_head if isinstance(raw_head, dict) else {}
+        raw_base = pr.get("base")
+        base: Dict[str, Any] = raw_base if isinstance(raw_base, dict) else {}
+        merged = bool(pr.get("merged") or pr.get("merged_at"))
+        return {
+            "pr_number": pr.get("number"),
+            "pr_url": pr.get("html_url"),
+            "state": pr.get("state"),
+            "merged": merged,
+            "merged_at": pr.get("merged_at"),
+            "merge_commit_sha": pr.get("merge_commit_sha"),
+            "closed_at": pr.get("closed_at"),
+            "updated_at": pr.get("updated_at"),
+            "created_at": pr.get("created_at"),
+            "title": pr.get("title"),
+            "body": pr.get("body") or "",
+            "head_ref": head.get("ref"),
+            "head_sha": head.get("sha"),
+            "base_ref": base.get("ref"),
+            "base_sha": base.get("sha"),
+        }
+
+    def get_default_branch(self, owner: str, repo: str) -> Dict[str, Any]:
+        """Fetch repository default branch name and current HEAD SHA."""
+        status, data = self._github_request("GET", f"/repos/{owner}/{repo}")
+        if status != 200 or not isinstance(data, dict):
+            return {"name": "main", "sha": None}
+        default_name = str(data.get("default_branch") or "main")
+        branch_info = self.get_branch(owner, repo, default_name)
+        return {
+            "name": default_name,
+            "sha": branch_info.get("sha") if branch_info else None,
+        }
+
+    def get_branch(self, owner: str, repo: str, branch: str) -> Optional[Dict[str, Any]]:
+        """Read branch metadata from GitHub; returns None when the branch does not exist."""
+        quoted = urllib.parse.quote(branch, safe="")
+        status, data = self._github_request("GET", f"/repos/{owner}/{repo}/branches/{quoted}")
+        if status == 404 or not isinstance(data, dict):
+            return None
+        raw_commit = data.get("commit")
+        commit: Dict[str, Any] = raw_commit if isinstance(raw_commit, dict) else {}
+        return {
+            "name": data.get("name") or branch,
+            "sha": commit.get("sha"),
+            "protected": bool(data.get("protected", False)),
+        }
+
+    def list_branch_commits(
+        self,
+        owner: str,
+        repo: str,
+        branch: str,
+        base_branch: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List commits unique to branch (via compare when base_branch is provided)."""
+        raw_commits: List[Any] = []
+        if base_branch:
+            base_q = urllib.parse.quote(base_branch, safe="")
+            head_q = urllib.parse.quote(branch, safe="")
+            status, data = self._github_request(
+                "GET", f"/repos/{owner}/{repo}/compare/{base_q}...{head_q}"
+            )
+            if status == 404:
+                return []
+            if isinstance(data, dict) and isinstance(data.get("commits"), list):
+                raw_commits = data["commits"]
+        else:
+            sha_q = urllib.parse.quote(branch, safe="")
+            status, data = self._github_request(
+                "GET", f"/repos/{owner}/{repo}/commits?sha={sha_q}&per_page=50"
+            )
+            if status == 404:
+                return []
+            if isinstance(data, list):
+                raw_commits = data
+
+        normalized: List[Dict[str, Any]] = []
+        for item in raw_commits:
+            if not isinstance(item, dict):
+                continue
+            raw_commit_obj = item.get("commit")
+            commit_obj: Dict[str, Any] = raw_commit_obj if isinstance(raw_commit_obj, dict) else {}
+            raw_author = commit_obj.get("author")
+            author: Dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+            raw_committer = commit_obj.get("committer")
+            committer: Dict[str, Any] = raw_committer if isinstance(raw_committer, dict) else {}
+            raw_gh_author = item.get("author")
+            gh_author: Dict[str, Any] = raw_gh_author if isinstance(raw_gh_author, dict) else {}
+            normalized.append(
+                {
+                    "sha": item.get("sha"),
+                    "author_name": author.get("name") or item.get("author_name") or "",
+                    "author_email": author.get("email") or item.get("author_email") or "",
+                    "committer_name": committer.get("name") or item.get("committer_name") or "",
+                    "committer_email": committer.get("email") or item.get("committer_email") or "",
+                    "author_login": gh_author.get("login") or item.get("author_login") or "",
+                }
+            )
+        return normalized
+
+    def list_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        *,
+        head: Optional[str] = None,
+        state: str = "all",
+    ) -> List[Dict[str, Any]]:
+        """List pull requests filtered by head branch and state."""
+        params: Dict[str, str] = {"state": state, "per_page": "50"}
+        if head:
+            params["head"] = head if ":" in head else f"{owner}:{head}"
+        query = urllib.parse.urlencode(params)
+        status, data = self._github_request("GET", f"/repos/{owner}/{repo}/pulls?{query}")
+        if status == 404 or not isinstance(data, list):
+            return []
+        return [self._normalize_pr(item) for item in data if isinstance(item, dict)]
+
+    def get_pull_request(
+        self, owner: str, repo: str, pr_number: int
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch full details for a single pull request including merge state."""
+        status, data = self._github_request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}")
+        if status == 404 or not isinstance(data, dict):
+            return None
+        return self._normalize_pr(data)
+
+    def update_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update an existing pull request's title and/or body."""
+        payload: Dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if not payload:
+            return self.get_pull_request(owner, repo, pr_number)
+        status, data = self._github_request(
+            "PATCH", f"/repos/{owner}/{repo}/pulls/{pr_number}", payload=payload
+        )
+        if status in (200, 201) and isinstance(data, dict):
+            return {
+                "status": "opened",
+                "updated": True,
+                "pr_url": data.get("html_url"),
+                "pr_number": data.get("number", pr_number),
+                "title": data.get("title"),
+                "provider": "github-api",
+            }
+        return None
+
     def create_pull_request(
         self,
         owner: str,
@@ -148,9 +389,27 @@ class GitHubMCPBridge:
         base: str = "main",
         body: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Attempt to open pull request via GitHub MCP server or GitHub API."""
+        """Open or reuse an existing pull request via GitHub MCP server or GitHub REST API."""
         if not self.token:
             return None
+
+        # 0. Check for an existing open PR for this head branch first.
+        try:
+            existing = self.list_pull_requests(
+                owner, repo, head=f"{owner}:{head}", state="open"
+            )
+            if existing:
+                return {
+                    "status": "opened",
+                    "existing": True,
+                    "pr_url": existing[0].get("pr_url"),
+                    "pr_number": existing[0].get("pr_number"),
+                    "title": existing[0].get("title"),
+                    "provider": "github-api",
+                }
+        except GitHubBridgeError as exc:
+            logger.warning("Pre-create PR lookup failed for %s/%s (%s): %s", owner, repo, head, exc)
+            raise
 
         # 1. Try via external GitHub MCP Server
         if self._mcp_client:
@@ -177,28 +436,51 @@ class GitHubMCPBridge:
                 logger.debug("External GitHub MCP server create_pull_request failed: %s; trying REST API", exc)
 
         # 2. Direct REST API Fallback
-        api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls"
-        headers = {
-            "Authorization": f"token {self.token}",
-            "Accept": "application/vnd.github.v3+json",
-            "Content-Type": "application/json",
-            "User-Agent": "VulnFlow-MCP-Bridge",
-        }
-        payload = json.dumps({"title": title, "head": head, "base": base, "body": body}).encode("utf-8")
         try:
-            req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            status, data = self._github_request(
+                "POST",
+                f"/repos/{owner}/{repo}/pulls",
+                payload={"title": title, "head": head, "base": base, "body": body},
+            )
+            if status in (200, 201) and isinstance(data, dict):
                 return {
                     "status": "opened",
                     "pr_url": data.get("html_url"),
                     "pr_number": data.get("number"),
                     "provider": "github-api",
                 }
-        except urllib.error.HTTPError as exc:
-            logger.warning("GitHub API PR creation failed (HTTP %d): %s", exc.code, exc.read().decode("utf-8", errors="ignore"))
+            if status == 422:
+                # Treat HTTP 422 ("pull request already exists") as a lookup and return existing PR.
+                existing = self.list_pull_requests(
+                    owner, repo, head=f"{owner}:{head}", state="open"
+                )
+                if existing:
+                    return {
+                        "status": "opened",
+                        "existing": True,
+                        "pr_url": existing[0].get("pr_url"),
+                        "pr_number": existing[0].get("pr_number"),
+                        "title": existing[0].get("title"),
+                        "provider": "github-api",
+                    }
+                msg = data.get("message", "Validation failed") if isinstance(data, dict) else "HTTP 422"
+                logger.warning("GitHub API PR creation returned HTTP 422 without open PR: %s", msg)
+                return {
+                    "status": "failed",
+                    "status_code": 422,
+                    "error": f"GitHub API HTTP 422: {msg}",
+                }
+        except GitHubBridgeError as exc:
+            logger.warning("GitHub API PR creation failed: %s", exc)
+            return {
+                "status": "failed",
+                "status_code": exc.status_code,
+                "error": str(exc),
+                "retryable": exc.retryable,
+            }
         except Exception as exc:
             logger.warning("GitHub PR creation error: %s", exc)
+            return {"status": "failed", "error": exc.__class__.__name__}
 
         return None
 

@@ -21,17 +21,59 @@ def route_after_policy(state: VulnFlowState) -> str:
 
 
 def route_after_plan(state: VulnFlowState) -> str:
-    """Route plans through the human approval gate or report verification."""
+    """Route plans through cross-run PR reconciliation before approval or report verification."""
+    return "reconcile"
+
+
+def route_after_reconcile(state: VulnFlowState) -> str:
+    """Bypass approve/fix/test/pr when plans are unchanged, skipped, or failed verification."""
+    outcomes = set(state.reconcile_outcomes.values()) if state.reconcile_outcomes else {
+        plan.reconcile_outcome for plan in state.plans if plan.reconcile_outcome
+    }
     if state.mode == "report":
+        if "failed_verify" in outcomes:
+            state.terminal_status = "failed_verification"
+            state.exit_code = 30
+            state.blocking_reason = (
+                "Previous fix PR merged but finding persists on default branch"
+            )
+            return "end"
         return "verify"
-    return "approve"
+
+    actionable = {"created", "updated", "resumed"}
+    if "error" in outcomes and not outcomes.intersection(actionable):
+        state.terminal_status = "error"
+        state.exit_code = 1
+        return "end"
+
+    if outcomes.intersection(actionable) or not state.plans:
+        return "approve"
+
+    if "failed_verify" in outcomes:
+        state.terminal_status = "failed_verification"
+        state.exit_code = 30
+        state.blocking_reason = (
+            "Previous fix PR merged but finding persists on default branch"
+        )
+        return "end"
+
+    state.terminal_status = "completed"
+    state.exit_code = 0
+    return "end"
 
 
 def route_after_approve(state: VulnFlowState) -> str:
-    """Route after approval evaluation: proceed to fix, pause for review, or halt to exception."""
+    """Route after approval evaluation: proceed to fix, pause for review, end if reconciled, or halt."""
     if not state.approved_plans:
         if getattr(state, "pending_approval_plans", None):
             return "pause"
+        if not state.rejected_plans and state.plans and all(
+            plan.reconcile_outcome in {"unchanged", "skipped_rejected", "skipped_conflict"}
+            for plan in state.plans
+        ):
+            state.terminal_status = "completed"
+            state.exit_code = 0
+            return "end"
         return "exception"
     return "fix"
 

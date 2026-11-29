@@ -89,6 +89,8 @@ class ReportHeader(ReportModel):
     outcome: str
     exit_code: int
     repo_changes: RepoChanges
+    reconcile_outcome: str | None = None
+    reconcile_outcomes: dict[str, str] = Field(default_factory=dict)
 
 
 class ExecutiveSummary(ReportModel):
@@ -202,6 +204,10 @@ class RootCauseReport(ReportModel):
     actual_execution_steps: tuple[str, ...] = ()
     verification_results: tuple[VerificationResult, ...] = ()
     remaining_developer_actions: tuple[str, ...] = ()
+    reconcile_outcome: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    fix_status_note: str | None = None
 
 
 class EvaluatedRule(ReportModel):

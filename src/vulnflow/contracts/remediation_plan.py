@@ -36,6 +36,32 @@ class RiskTier(str, enum.Enum):
     )
 
 
+class ReconcileOutcome(str, enum.Enum):
+    """Deterministic reconciliation outcome for a plan across CI runs."""
+
+    CREATED = "created"
+    UNCHANGED = "unchanged"
+    UPDATED = "updated"
+    RESUMED = "resumed"
+    SKIPPED_REJECTED = "skipped_rejected"
+    SKIPPED_CONFLICT = "skipped_conflict"
+    FAILED_VERIFY = "failed_verify"
+    ERROR = "error"
+
+
+class PlanLifecycleStatus(str, enum.Enum):
+    """Lifecycle status of a remediation plan tied to approvals and PR state."""
+
+    PROPOSED = "proposed"
+    AWAITING_APPROVAL = "awaiting_approval"
+    APPROVED = "approved"
+    PR_OPEN = "pr_open"
+    MERGED = "merged"
+    CLOSED_REJECTED = "closed_rejected"
+    SUPERSEDED = "superseded"
+    FAILED = "failed"
+
+
 class CodeRefactorProposal(BaseModel):
     """Validated model proposal for one minimal source compatibility change."""
 
@@ -130,6 +156,13 @@ class RemediationPlan:
     verification: Optional[VerificationResult] = None
     id: str = field(default_factory=lambda: f"PLAN-{uuid.uuid4().hex[:12]}")
     target_package: Optional[str] = None
+    plan_key: Optional[str] = None
+    fingerprint: Optional[str] = None
+    branch_name: Optional[str] = None
+    reconcile_outcome: Optional[str] = None
+    lifecycle_status: str = PlanLifecycleStatus.PROPOSED.value
+    existing_pr_number: Optional[int] = None
+    existing_pr_url: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -155,6 +188,13 @@ class RemediationPlan:
             "verification": self.verification.to_dict()
             if isinstance(self.verification, VerificationResult)
             else self.verification,
+            "plan_key": self.plan_key,
+            "fingerprint": self.fingerprint,
+            "branch_name": self.branch_name,
+            "reconcile_outcome": self.reconcile_outcome,
+            "lifecycle_status": self.lifecycle_status,
+            "existing_pr_number": self.existing_pr_number,
+            "existing_pr_url": self.existing_pr_url,
         }
 
     @classmethod
@@ -200,4 +240,11 @@ class RemediationPlan:
             llm_enrichment=data.get("llm_enrichment"),
             campaign_id=data.get("campaign_id"),
             verification=verification,
+            plan_key=data.get("plan_key"),
+            fingerprint=data.get("fingerprint"),
+            branch_name=data.get("branch_name"),
+            reconcile_outcome=data.get("reconcile_outcome"),
+            lifecycle_status=data.get("lifecycle_status", PlanLifecycleStatus.PROPOSED.value),
+            existing_pr_number=data.get("existing_pr_number"),
+            existing_pr_url=data.get("existing_pr_url"),
         )

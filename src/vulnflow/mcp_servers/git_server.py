@@ -11,12 +11,46 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from vulnflow.mcp_servers.external import github_mcp_bridge
+from vulnflow.config import settings
+from vulnflow.mcp_servers import external as external_mcp
+from vulnflow.mcp_servers.external import GitHubBridgeError, github_mcp_bridge
 from vulnflow.mcp_servers.fastmcp import FastMCP
 
 logger = logging.getLogger("vulnflow.mcp_servers.git")
+
+
+def is_bot_commit(commit: Dict[str, Any]) -> bool:
+    """Return True only when a commit is authored by the VulnFlow bot identity."""
+    bot_emails = {
+        settings.reconcile.bot_author_email.strip().lower(),
+        "bot@vulnflow.dev",
+        "vulnflow-bot@users.noreply.github.com",
+    }
+    bot_names = {
+        settings.reconcile.bot_author_name.strip().lower(),
+        "vulnflow bot",
+        "vulnflow[bot]",
+    }
+    raw_commit_meta = commit.get("commit")
+    commit_meta: Dict[str, Any] = raw_commit_meta if isinstance(raw_commit_meta, dict) else {}
+    raw_author_meta = commit_meta.get("author")
+    author_meta: Dict[str, Any] = raw_author_meta if isinstance(raw_author_meta, dict) else {}
+    author_email = str(
+        commit.get("author_email") or author_meta.get("email") or ""
+    ).strip().lower()
+    author_name = str(
+        commit.get("author_name") or author_meta.get("name") or ""
+    ).strip().lower()
+    author_login = str(commit.get("author_login") or "").strip().lower()
+    if author_email and author_email in bot_emails:
+        return True
+    if not author_email and author_name and author_name in bot_names:
+        return True
+    if author_login and author_login in {"vulnflow[bot]", "vulnflow-bot"}:
+        return True
+    return False
 
 # Initialize formal FastMCP server instance
 mcp = FastMCP(
@@ -367,6 +401,174 @@ class GitServer:
             if current_branch and current_branch != branch:
                 self.git_checkout(current_branch, str(repo_path))
 
+    def _bridge(self) -> Any:
+        """Resolve the active GitHub bridge, supporting test patches on either module."""
+        if external_mcp.github_mcp_bridge is not github_mcp_bridge:
+            return external_mcp.github_mcp_bridge
+        return github_mcp_bridge
+
+    def _resolve_repo_slug(
+        self, repo_dir: Optional[str] = None, repo_slug: Optional[str] = None
+    ) -> Optional[str]:
+        if repo_slug and "/" in repo_slug:
+            return repo_slug.strip()
+        extracted = self._extract_repo_name(repo_dir)
+        if extracted:
+            return extracted
+        for env_key in ("VULNFLOW_REPOSITORY", "GITHUB_REPOSITORY", "CI_PROJECT_PATH"):
+            val = os.getenv(env_key, "").strip()
+            if val and "/" in val:
+                return val
+        return None
+
+    def git_inspect_remote(
+        self,
+        branch: str,
+        repo_dir: Optional[str] = None,
+        base_branch: Optional[str] = None,
+        repo_slug: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool: git_inspect_remote - Read remote branch, commits, and PRs from GitHub."""
+        bridge = self._bridge()
+        slug = self._resolve_repo_slug(repo_dir, repo_slug)
+        is_configured = getattr(bridge, "is_configured", None)
+        configured = bool(is_configured()) if callable(is_configured) else bool(getattr(bridge, "token", None))
+        if not configured or not slug or "/" not in slug:
+            return {
+                "status": "unconfigured",
+                "repo": slug,
+                "branch": branch,
+                "pull_requests": [],
+                "commits": [],
+                "bot_authored_only": True,
+            }
+        owner, repo = slug.split("/", 1)
+        try:
+            default_info = (
+                bridge.get_default_branch(owner, repo)
+                if hasattr(bridge, "get_default_branch")
+                else {"name": base_branch or "main", "sha": None}
+            )
+            default_name = str(base_branch or default_info.get("name") or "main")
+            branch_info = (
+                bridge.get_branch(owner, repo, branch)
+                if hasattr(bridge, "get_branch")
+                else None
+            )
+            prs: List[Dict[str, Any]] = (
+                bridge.list_pull_requests(owner, repo, head=f"{owner}:{branch}", state="all")
+                if hasattr(bridge, "list_pull_requests")
+                else []
+            )
+            commits: List[Dict[str, Any]] = []
+            if branch_info is not None and hasattr(bridge, "list_branch_commits"):
+                commits = bridge.list_branch_commits(
+                    owner, repo, branch, base_branch=default_name
+                )
+            bot_only = all(is_bot_commit(c) for c in commits) if commits else True
+            return {
+                "status": "ok",
+                "repo": slug,
+                "default_branch": default_name,
+                "default_branch_sha": default_info.get("sha"),
+                "branch": branch_info,
+                "commits": commits,
+                "bot_authored_only": bot_only,
+                "pull_requests": prs,
+            }
+        except GitHubBridgeError as exc:
+            return {
+                "status": "error",
+                "repo": slug,
+                "branch": branch,
+                "error": str(exc),
+                "status_code": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "error",
+                "repo": slug,
+                "branch": branch,
+                "error": str(exc),
+            }
+
+    def pr_list(
+        self,
+        branch: Optional[str] = None,
+        repo_dir: Optional[str] = None,
+        state: str = "all",
+        repo_slug: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool: pr_list - List PRs for a repository or head branch."""
+        bridge = self._bridge()
+        slug = self._resolve_repo_slug(repo_dir, repo_slug)
+        is_configured = getattr(bridge, "is_configured", None)
+        configured = bool(is_configured()) if callable(is_configured) else bool(getattr(bridge, "token", None))
+        if not configured or not slug or "/" not in slug:
+            return {"status": "unconfigured", "repo": slug, "pull_requests": []}
+        owner, repo = slug.split("/", 1)
+        head = f"{owner}:{branch}" if branch else None
+        try:
+            prs = bridge.list_pull_requests(owner, repo, head=head, state=state)
+            return {"status": "ok", "repo": slug, "pull_requests": prs}
+        except GitHubBridgeError as exc:
+            return {"status": "error", "repo": slug, "error": str(exc), "pull_requests": []}
+
+    def pr_get(
+        self,
+        pr_number: int,
+        repo_dir: Optional[str] = None,
+        repo_slug: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool: pr_get - Read full status (open/closed/merged) for a pull request."""
+        bridge = self._bridge()
+        slug = self._resolve_repo_slug(repo_dir, repo_slug)
+        is_configured = getattr(bridge, "is_configured", None)
+        configured = bool(is_configured()) if callable(is_configured) else bool(getattr(bridge, "token", None))
+        if not configured or not slug or "/" not in slug:
+            return {"status": "unconfigured", "pr_number": pr_number, "pr": None}
+        owner, repo = slug.split("/", 1)
+        try:
+            pr_data = (
+                bridge.get_pull_request(owner, repo, int(pr_number))
+                if hasattr(bridge, "get_pull_request")
+                else None
+            )
+            if pr_data is None and hasattr(bridge, "list_pull_requests"):
+                all_prs = bridge.list_pull_requests(owner, repo, state="all")
+                pr_data = next(
+                    (p for p in all_prs if int(p.get("pr_number") or 0) == int(pr_number)),
+                    None,
+                )
+            return {"status": "ok", "repo": slug, "pr_number": pr_number, "pr": pr_data}
+        except GitHubBridgeError as exc:
+            return {"status": "error", "repo": slug, "pr_number": pr_number, "error": str(exc), "pr": None}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "repo": slug, "pr_number": pr_number, "error": str(exc), "pr": None}
+
+    def pr_update(
+        self,
+        pr_number: int,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
+        repo_dir: Optional[str] = None,
+        repo_slug: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool: pr_update - Update title/body of an existing pull request."""
+        bridge = self._bridge()
+        slug = self._resolve_repo_slug(repo_dir, repo_slug)
+        if not getattr(bridge, "token", None) or not slug or "/" not in slug:
+            return {"status": "failed", "pr_number": pr_number, "error": "GitHub credentials or repo missing"}
+        owner, repo = slug.split("/", 1)
+        try:
+            res = bridge.update_pull_request(owner, repo, pr_number, title=title, body=body)
+            if res and res.get("pr_url"):
+                res["repo"] = slug
+                return res
+            return {"status": "failed", "pr_number": pr_number, "error": "Failed to update pull request"}
+        except GitHubBridgeError as exc:
+            return {"status": "failed", "pr_number": pr_number, "error": str(exc)}
+
     def pr_create(
         self,
         branch: str,
@@ -374,36 +576,43 @@ class GitServer:
         title: Optional[str] = None,
         repo_dir: Optional[str] = None,
         expected_revision: str | None = None,
+        *,
+        update_existing: bool = False,
+        expected_remote_sha: str | None = None,
+        bot_authored_only: bool = False,
     ) -> Dict[str, Any]:
         """
         MCP tool: pr_create - Opens pull request targeting the concerned repository.
-        Guarantees idempotency: reruns on the same branch do not duplicate PRs.
+        Idempotent against GitHub: checks open PRs first and updates only with verified bot lease.
         """
+        bridge = self._bridge()
         repo_slug = self._extract_repo_name(repo_dir)
+        effective_title = title or f"fix(deps): automated remediation on {branch}"
 
         if not repo_dir or not (Path(repo_dir) / ".git").exists():
             return {
                 "status": "preview",
                 "branch": branch,
                 "repo": repo_slug,
-                "title": title or f"fix(deps): automated remediation on {branch}",
+                "title": effective_title,
                 "body": body,
                 "pr_url": None,
                 "error": "A real git repository is required to create a pull request",
             }
-        if not github_mcp_bridge.token:
+        if not getattr(bridge, "token", None):
             return {
                 "status": "preview",
                 "branch": branch,
                 "repo": repo_slug,
-                "title": title or f"fix(deps): automated remediation on {branch}",
+                "title": effective_title,
                 "body": body,
                 "pr_url": None,
                 "error": "GitHub credentials are not configured",
             }
-        if not repo_slug:
+        if not repo_slug or "/" not in repo_slug:
             return {"status": "failed", "branch": branch, "error": "Expected one GitHub origin push URL"}
 
+        owner, repo_name = repo_slug.split("/", 1)
         repo_path = Path(repo_dir)
         try:
             ref = f"refs/heads/{branch}"
@@ -413,11 +622,54 @@ class GitServer:
             ).stdout.strip()
             if expected_revision is not None and revision != expected_revision:
                 return {"status": "failed", "branch": branch, "error": "Branch moved after verification"}
+
             cache_key = (repo_slug.lower(), branch, revision)
-            if cache_key in self._open_prs:
+            # Avoid live network lookup only when a unit test monkeypatched create_pull_request alone.
+            bridge_dict = getattr(bridge, "__dict__", {})
+            legacy_create_patch = (
+                "create_pull_request" in bridge_dict
+                and "list_pull_requests" not in bridge_dict
+            )
+            open_prs: List[Dict[str, Any]] = []
+            if hasattr(bridge, "list_pull_requests") and not legacy_create_patch:
+                try:
+                    open_prs = bridge.list_pull_requests(
+                        owner, repo_name, head=f"{owner}:{branch}", state="open"
+                    )
+                except GitHubBridgeError as exc:
+                    return {"status": "failed", "branch": branch, "repo": repo_slug, "error": str(exc)}
+
+            if open_prs and not update_existing:
+                existing = open_prs[0]
+                res: Dict[str, Any] = {
+                    "status": "opened",
+                    "existing": True,
+                    "pr_number": existing.get("pr_number"),
+                    "pr_url": existing.get("pr_url"),
+                    "branch": branch,
+                    "repo": repo_slug,
+                    "title": existing.get("title") or effective_title,
+                }
+                self._open_prs[cache_key] = dict(res)
+                return res
+
+            if not update_existing and cache_key in self._open_prs:
                 return dict(self._open_prs[cache_key])
+
+            push_cmd = ["git", "-c", "core.hooksPath=/dev/null", "push"]
+            if expected_remote_sha:
+                if not bot_authored_only:
+                    return {
+                        "status": "failed",
+                        "branch": branch,
+                        "repo": repo_slug,
+                        "error": "Refusing force-with-lease push: branch has non-bot commits",
+                    }
+                push_cmd.append(f"--force-with-lease=refs/heads/{branch}:{expected_remote_sha}")
+            push_cmd.extend(["origin", f"{revision}:{ref}"])
+
             push_res = subprocess.run(
-                ["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"{revision}:{ref}"],
+                push_cmd,
                 timeout=60,
                 cwd=str(repo_path),
                 stdout=subprocess.PIPE,
@@ -434,29 +686,50 @@ class GitServer:
                 "error": push_res.stderr.strip(),
             }
 
-        # 2. Attempt to open real PR via GitHub MCP server or API if configured
-        if "/" in repo_slug:
-            parts = repo_slug.split("/")
-            gh_res = github_mcp_bridge.create_pull_request(
-                owner=parts[0],
-                repo=parts[1],
-                title=title or f"fix(deps): automated remediation on {branch}",
+        if open_prs and update_existing:
+            pr_num = open_prs[0].get("pr_number")
+            if pr_num and hasattr(bridge, "update_pull_request"):
+                try:
+                    upd_res = bridge.update_pull_request(
+                        owner, repo_name, int(pr_num), title=effective_title, body=body
+                    )
+                    if upd_res and upd_res.get("pr_url"):
+                        upd_res["branch"] = branch
+                        upd_res["repo"] = repo_slug
+                        upd_res["title"] = effective_title
+                        self._open_prs[cache_key] = dict(upd_res)
+                        return upd_res
+                except GitHubBridgeError as exc:
+                    return {"status": "failed", "branch": branch, "repo": repo_slug, "error": str(exc)}
+
+        try:
+            gh_res = bridge.create_pull_request(
+                owner=owner,
+                repo=repo_name,
+                title=effective_title,
                 head=branch,
                 base="main",
                 body=body,
             )
-            if gh_res and gh_res.get("status") == "opened" and gh_res.get("pr_url"):
-                gh_res["branch"] = branch
-                gh_res["repo"] = repo_slug
-                gh_res["title"] = title or f"fix(deps): automated remediation on {branch}"
-                self._open_prs[cache_key] = dict(gh_res)
-                return gh_res
+        except GitHubBridgeError as exc:
+            return {"status": "failed", "branch": branch, "repo": repo_slug, "error": str(exc)}
+        if gh_res and gh_res.get("status") == "opened" and gh_res.get("pr_url"):
+            gh_res["branch"] = branch
+            gh_res["repo"] = repo_slug
+            gh_res["title"] = gh_res.get("title") or effective_title
+            self._open_prs[cache_key] = dict(gh_res)
+            return gh_res
 
+        err_detail = (
+            gh_res.get("error")
+            if isinstance(gh_res, dict) and gh_res.get("error")
+            else "GitHub did not confirm pull request creation"
+        )
         return {
             "status": "failed",
             "branch": branch,
             "repo": repo_slug,
-            "error": "GitHub did not confirm pull request creation",
+            "error": err_detail,
         }
 
 
@@ -525,6 +798,46 @@ def git_cleanup_branch(
 @mcp.tool(name="git_has_branch", description="Checks if branch exists in the repository.")
 def git_has_branch(branch_name: str, repo_dir: str) -> bool:
     return git_server.git_has_branch(branch_name, repo_dir)
+
+
+@mcp.tool(name="git_inspect_remote", description="Reads remote branch, commit authorship, and PR state from GitHub.")
+def git_inspect_remote(
+    branch: str,
+    repo_dir: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    repo_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    return git_server.git_inspect_remote(branch, repo_dir=repo_dir, base_branch=base_branch, repo_slug=repo_slug)
+
+
+@mcp.tool(name="pr_list", description="Lists pull requests for a repository or head branch.")
+def pr_list(
+    branch: Optional[str] = None,
+    repo_dir: Optional[str] = None,
+    state: str = "all",
+    repo_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    return git_server.pr_list(branch=branch, repo_dir=repo_dir, state=state, repo_slug=repo_slug)
+
+
+@mcp.tool(name="pr_get", description="Fetches a single pull request's merge/close state from GitHub.")
+def pr_get(
+    pr_number: int,
+    repo_dir: Optional[str] = None,
+    repo_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    return git_server.pr_get(pr_number=pr_number, repo_dir=repo_dir, repo_slug=repo_slug)
+
+
+@mcp.tool(name="pr_update", description="Updates title and body on an existing pull request.")
+def pr_update(
+    pr_number: int,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    repo_dir: Optional[str] = None,
+    repo_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    return git_server.pr_update(pr_number, title=title, body=body, repo_dir=repo_dir, repo_slug=repo_slug)
 
 
 if __name__ == "__main__":

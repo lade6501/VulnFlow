@@ -25,10 +25,12 @@ from vulnflow.orchestrator.nodes import (
     test_node,
     verify_node,
 )
+from vulnflow.orchestrator.reconcile import reconcile_node
 from vulnflow.orchestrator.routing import (
     route_after_approve,
     route_after_plan,
     route_after_policy,
+    route_after_reconcile,
     route_after_test,
     route_after_verify,
 )
@@ -56,6 +58,7 @@ class VulnFlowWorkflow:
             "rootcause": rootcause_node,
             "policy": policy_node,
             "plan": plan_node,
+            "reconcile": reconcile_node,
             "approve": approve_node,
             "fix": fix_node,
             "test": test_node,
@@ -174,13 +177,44 @@ class VulnFlowWorkflow:
                         )
                         return state
 
-                    # 5. Plan
+                    # 5. Plan & Reconcile
                     state = self._run_node("plan", state, deadline=deadline)
-                    if route_after_plan(state) == "verify":  # Report-only mode
+                    if route_after_plan(state) == "reconcile":
+                        state = self._run_node("reconcile", state, deadline=deadline)
+                    rec_route = route_after_reconcile(state)
+                    if rec_route == "verify":  # Report-only mode
                         state = self._run_node("verify", state, deadline=deadline)
                         langsmith_tracer.end_workflow_run(
                             state.run_id,
-                            outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
+                            outputs={
+                                "terminal_status": state.terminal_status,
+                                "exit_code": state.exit_code,
+                                "reconcile_outcome": state.reconcile_outcome,
+                            },
+                            status=state.terminal_status,
+                        )
+                        return state
+                    if rec_route == "end":
+                        state.append_audit(
+                            "RUN_COMPLETED",
+                            "orchestrator",
+                            {
+                                "run_id": state.run_id,
+                                "terminal_status": state.terminal_status,
+                                "exit_code": state.exit_code,
+                                "reconcile_outcome": state.reconcile_outcome,
+                                "reconcile_outcomes": state.reconcile_outcomes,
+                                "findings_resolved": 0,
+                                "prs_opened": 0,
+                            },
+                        )
+                        langsmith_tracer.end_workflow_run(
+                            state.run_id,
+                            outputs={
+                                "terminal_status": state.terminal_status,
+                                "exit_code": state.exit_code,
+                                "reconcile_outcome": state.reconcile_outcome,
+                            },
                             status=state.terminal_status,
                         )
                         return state
@@ -193,6 +227,13 @@ class VulnFlowWorkflow:
                         state.run_id,
                         outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                         status="PENDING_APPROVAL",
+                    )
+                    return state
+                elif approve_route == "end":
+                    langsmith_tracer.end_workflow_run(
+                        state.run_id,
+                        outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
+                        status=state.terminal_status,
                     )
                     return state
                 elif approve_route == "exception":
@@ -243,6 +284,8 @@ class VulnFlowWorkflow:
                         "run_id": state.run_id,
                         "terminal_status": state.terminal_status,
                         "exit_code": state.exit_code,
+                        "reconcile_outcome": state.reconcile_outcome,
+                        "reconcile_outcomes": state.reconcile_outcomes,
                         "findings_resolved": findings_resolved,
                         "prs_opened": len(state.pull_requests),
                     },

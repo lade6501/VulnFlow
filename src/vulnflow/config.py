@@ -85,6 +85,16 @@ class ObservabilityConfig:
 
 
 @dataclass
+class ReconcileConfig:
+    """Configuration for cross-run PR reconciliation and approval lifecycle."""
+
+    rejected_cooldown_days: float = 7.0
+    approval_ttl_days: float = 30.0
+    bot_author_name: str = "VulnFlow Bot"
+    bot_author_email: str = "bot@vulnflow.dev"
+
+
+@dataclass
 class VulnFlowConfig:
     """Master runtime configuration for VulnFlow system components."""
 
@@ -93,6 +103,7 @@ class VulnFlowConfig:
     llm: LLMProviderConfig = field(default_factory=LLMProviderConfig)
     langsmith: LangSmithConfig = field(default_factory=LangSmithConfig)
     observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)
+    reconcile: ReconcileConfig = field(default_factory=ReconcileConfig)
     provider_models: Dict[str, str] = field(default_factory=dict)
     role_models: Dict[str, str] = field(default_factory=dict)
     role_providers: Dict[str, str] = field(default_factory=dict)
@@ -265,12 +276,26 @@ class VulnFlowConfig:
             workflow_timeout_seconds=float(os.getenv("VULNFLOW_WORKFLOW_TIMEOUT_SECONDS", "900.0")),
         )
 
+        reconcile_config = ReconcileConfig(
+            rejected_cooldown_days=max(
+                0.0, float(os.getenv("VULNFLOW_REJECTED_COOLDOWN_DAYS", "7.0"))
+            ),
+            approval_ttl_days=max(
+                1.0, float(os.getenv("VULNFLOW_APPROVAL_TTL_DAYS", "30.0"))
+            ),
+            bot_author_name=os.getenv("VULNFLOW_BOT_AUTHOR_NAME", "VulnFlow Bot").strip()
+            or "VulnFlow Bot",
+            bot_author_email=os.getenv("VULNFLOW_BOT_AUTHOR_EMAIL", "bot@vulnflow.dev").strip()
+            or "bot@vulnflow.dev",
+        )
+
         return cls(
             env=env,
             log_level=log_level,
             llm=llm_config,
             langsmith=langsmith_config,
             observability=obs_config,
+            reconcile=reconcile_config,
             provider_models=provider_models,
             role_models=role_models,
             role_providers=role_providers,
@@ -319,6 +344,7 @@ class VulnFlowConfig:
         self.llm = new_cfg.llm
         self.langsmith = new_cfg.langsmith
         self.observability = new_cfg.observability
+        self.reconcile = new_cfg.reconcile
         self.provider_models = new_cfg.provider_models
         self.role_models = new_cfg.role_models
         self.role_providers = new_cfg.role_providers

@@ -12,6 +12,7 @@ def format_pr_body(
     plan: RemediationPlan,
     verification: VerificationResult | None = None,
     repo_url: str | None = None,
+    marker: str | None = None,
 ) -> str:
     """
     Format a rich, structured Markdown description for a remediation pull request.
@@ -68,6 +69,8 @@ def format_pr_body(
         "---",
         "*Generated automatically by [VulnFlow](https://github.com/vulnflow/vulnflow). No human intervention was required.*",
     ])
+    if marker:
+        body_lines.extend(["", marker])
 
     return "\n".join(body_lines)
 
@@ -76,6 +79,7 @@ def format_campaign_pr_body(
     plans: list[RemediationPlan],
     verification: VerificationResult | None = None,
     repo_url: str | None = None,
+    markers: list[str] | None = None,
 ) -> str:
     """
     Format a consolidated Markdown description for a multi-dependency campaign PR.
@@ -181,6 +185,9 @@ def format_campaign_pr_body(
         "---",
         "*Generated automatically by [VulnFlow](https://github.com/vulnflow/vulnflow). Unified dependency campaign.*",
     ])
+    if markers:
+        body_lines.append("")
+        body_lines.extend(m for m in markers if m)
 
     return "\n".join(body_lines)
 

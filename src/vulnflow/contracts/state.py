@@ -56,6 +56,9 @@ class VulnFlowState:
     max_retries: int = 2
 
     # Exit status & reporting
+    reconcile_outcome: Optional[str] = None
+    reconcile_outcomes: Dict[str, str] = field(default_factory=dict)
+    reconciliations: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     blocking_reason: Optional[str] = None
     exception_ticket: Optional[Dict[str, Any]] = None
@@ -101,6 +104,9 @@ class VulnFlowState:
             "retry_count": self.retry_count,
             "max_retries": self.max_retries,
             "auto_approve": self.auto_approve,
+            "reconcile_outcome": self.reconcile_outcome,
+            "reconcile_outcomes": self.reconcile_outcomes,
+            "reconciliations": self.reconciliations,
             "error": self.error,
             "blocking_reason": self.blocking_reason,
             "exception_ticket": self.exception_ticket,
@@ -162,6 +168,12 @@ class VulnFlowState:
             state.max_retries = data["max_retries"]
         if "auto_approve" in data:
             state.auto_approve = bool(data["auto_approve"])
+        if "reconcile_outcome" in data:
+            state.reconcile_outcome = data["reconcile_outcome"]
+        if "reconcile_outcomes" in data and isinstance(data["reconcile_outcomes"], dict):
+            state.reconcile_outcomes = dict(data["reconcile_outcomes"])
+        if "reconciliations" in data and isinstance(data["reconciliations"], list):
+            state.reconciliations = list(data["reconciliations"])
         if "error" in data:
             state.error = data["error"]
         if "blocking_reason" in data:

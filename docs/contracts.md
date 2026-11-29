@@ -30,5 +30,14 @@ This contract was introduced by [ADR 0001](adr/0001-canonical-run-report.md).
   Automated retries and PR creation require confirmation.
 - Run creation and signed webhooks return HTTP 202 with a run ID and `queued` status. Clients poll
   `GET /api/runs/{run_id}` for the result. Queued runs have a null exit code.
+- Cross-run reconciliation (`reconcile` node, F44) computes deterministic `plan_key` and `fingerprint`,
+  embeds `<!-- vulnflow:plan_key=<k>;fingerprint=<f>;run=<run_id> -->` in PR bodies, reads GitHub via
+  `git_inspect_remote`/`pr_list`/`pr_get`, and updates existing bot-owned PRs with `--force-with-lease`
+  and `pr_update`.
+- Approvals are single-use (`pending`, `approved`, `rejected`, `consumed`, `void`, `expired`, `superseded`),
+  linked to `applied_pr_number`/`applied_pr_url` and `plan_fingerprint`, and synchronized via
+  `sync_approvals_with_github()` (`vulnflow reconcile`). Per-plan `lifecycle_status` (`proposed`,
+  `awaiting_approval`, `approved`, `pr_open`, `merged`, `closed_rejected`, `superseded`, `failed`) is
+  persisted in `RunStore` and returned by `GET /api/runs`.
 
 See [ADR 0002](adr/0002-remediation-evidence.md) for the rollout requirements.
