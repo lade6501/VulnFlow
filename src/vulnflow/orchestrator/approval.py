@@ -236,46 +236,49 @@ class ApprovalGate:
         ref_now = now or datetime.now(UTC)
         store = self._supabase()
         if store:
-            res = store.transition_approval_status(
-                approval_request_id=approval_id,
-                expected_old_status=expected_old_status,
-                new_status=new_status,
-                merged_sha=merged_sha,
-                void_reason=void_reason,
-                rejected_cooldown_days=settings.reconcile.rejected_cooldown_days,
-            )
-            if not res.get("transitioned"):
-                return {"transitioned": False, "approval_request_id": approval_id}
-            event_map = {
-                "approved": "APPROVAL_GRANTED",
-                "rejected": "APPROVAL_REJECTED",
-                "consumed": "APPROVAL_CONSUMED",
-                "void": "APPROVAL_VOIDED",
-                "expired": "APPROVAL_EXPIRED",
-                "superseded": "APPROVAL_SUPERSEDED",
-            }
-            _emit_transition_audit(
-                event_type=event_map.get(new_status, "APPROVAL_STATUS_CHANGED"),
-                actor=actor,
-                approval_id=approval_id,
-                plan_id=plan_id,
-                plan_key=res.get("plan_key"),
-                fingerprint=res.get("plan_fingerprint"),
-                pr_number=_extract_pr_number(
-                    res.get("applied_pr_number"), res.get("applied_pr_url")
-                ),
-                old_status=expected_old_status,
-                new_status=new_status,
-                run_id=run_id,
-                state=state,
-                extra={
-                    "reason": reason or void_reason,
-                    "merged_sha": merged_sha or res.get("merged_sha"),
-                    "void_reason": void_reason,
-                    **(extra_audit or {}),
-                },
-            )
-            return res
+            try:
+                res = store.transition_approval_status(
+                    approval_request_id=approval_id,
+                    expected_old_status=expected_old_status,
+                    new_status=new_status,
+                    merged_sha=merged_sha,
+                    void_reason=void_reason,
+                    rejected_cooldown_days=settings.reconcile.rejected_cooldown_days,
+                )
+                if not res.get("transitioned"):
+                    return {"transitioned": False, "approval_request_id": approval_id}
+                event_map = {
+                    "approved": "APPROVAL_GRANTED",
+                    "rejected": "APPROVAL_REJECTED",
+                    "consumed": "APPROVAL_CONSUMED",
+                    "void": "APPROVAL_VOIDED",
+                    "expired": "APPROVAL_EXPIRED",
+                    "superseded": "APPROVAL_SUPERSEDED",
+                }
+                _emit_transition_audit(
+                    event_type=event_map.get(new_status, "APPROVAL_STATUS_CHANGED"),
+                    actor=actor,
+                    approval_id=approval_id,
+                    plan_id=plan_id,
+                    plan_key=res.get("plan_key"),
+                    fingerprint=res.get("plan_fingerprint"),
+                    pr_number=_extract_pr_number(
+                        res.get("applied_pr_number"), res.get("applied_pr_url")
+                    ),
+                    old_status=expected_old_status,
+                    new_status=new_status,
+                    run_id=run_id,
+                    state=state,
+                    extra={
+                        "reason": reason or void_reason,
+                        "merged_sha": merged_sha or res.get("merged_sha"),
+                        "void_reason": void_reason,
+                        **(extra_audit or {}),
+                    },
+                )
+                return res
+            except Exception as exc:
+                log_or_raise(store, "approval transition", exc)
 
         with self._lock:
             self._load_persisted(repo_path)
@@ -897,7 +900,10 @@ class ApprovalGate:
         """Return pending and approved approval records for GitHub/TTL sync."""
         store = self._supabase()
         if store:
-            return store.list_syncable_approvals(repo_path)
+            try:
+                return store.list_syncable_approvals(repo_path)
+            except Exception as exc:
+                log_or_raise(store, "syncable approval list", exc)
         with self._lock:
             self._load_persisted(repo_path)
             return [
