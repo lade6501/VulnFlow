@@ -19,6 +19,10 @@ class ApprovalStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
+    CONSUMED = "consumed"
+    VOID = "void"
+    EXPIRED = "expired"
+    SUPERSEDED = "superseded"
 
 
 class ApprovalDecisionRequest(ApprovalApiModel):

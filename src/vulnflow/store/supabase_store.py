@@ -165,6 +165,23 @@ def approval_identity(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def plan_fingerprint(plan: RemediationPlan) -> str:
+    """Compute or return the plan fingerprint used to detect plan/finding changes."""
+    if getattr(plan, "fingerprint", None):
+        return str(plan.fingerprint)
+    payload = {
+        "schema": 1,
+        "target_package": (plan.target_package or "").strip().lower(),
+        "target_version": (plan.target_version or "").strip(),
+        "action": str(_enum_value(plan.action)).lower(),
+        "risk_tier": str(_enum_value(plan.risk_tier)).lower(),
+        "finding_ids": sorted(str(fid) for fid in (plan.finding_ids or []) if fid),
+        "issue_references": _stable_issue_references(plan),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def configured_approver_groups() -> list[str]:
     """Return the ordered groups required to approve a review-tier plan."""
     raw = os.getenv("VULNFLOW_APPROVER_GROUPS", "security")
@@ -239,10 +256,16 @@ class SupabaseStore:
         return repository_identity(repo_path, self.config.repository_key)
 
     def claim_approval(
-        self, state: VulnFlowState, plan: RemediationPlan
+        self,
+        state: VulnFlowState,
+        plan: RemediationPlan,
+        *,
+        ttl_days: float = 30.0,
+        rejected_cooldown_days: float = 7.0,
     ) -> dict[str, Any]:
         """Create or reuse the durable approval request for a plan occurrence."""
         approval_key = approval_identity(plan, ecosystem=state.ecosystem)
+        fp = plan_fingerprint(plan)
         result = self._rpc(
             "vulnflow_claim_approval",
             {
@@ -255,6 +278,10 @@ class SupabaseStore:
                 "p_plan_snapshot": plan.to_dict(),
                 "p_checkpoint_status": state.terminal_status,
                 "p_required_groups": configured_approver_groups(),
+                "p_plan_fingerprint": fp,
+                "p_plan_key": getattr(plan, "plan_key", None),
+                "p_ttl_days": ttl_days,
+                "p_rejected_cooldown_days": rejected_cooldown_days,
             },
         )
         if not isinstance(result, dict):
@@ -262,6 +289,88 @@ class SupabaseStore:
                 "vulnflow_claim_approval returned an invalid payload"
             )
         return result
+
+    def record_applied_pr(
+        self,
+        *,
+        repo_path: str | None,
+        plan_id: str,
+        pr_number: int | None,
+        pr_url: str | None,
+        approval_request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Link an opened or reconciled PR number and URL to an approval request."""
+        result = self._rpc(
+            "vulnflow_record_applied_pr",
+            {
+                "p_organization_slug": self.config.organization_slug,
+                "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
+                "p_plan_id": plan_id,
+                "p_pr_number": pr_number,
+                "p_pr_url": pr_url,
+                "p_approval_request_id": approval_request_id,
+            },
+        )
+        return result if isinstance(result, dict) else {}
+
+    def transition_approval_status(
+        self,
+        *,
+        approval_request_id: str,
+        expected_old_status: str,
+        new_status: str,
+        merged_sha: str | None = None,
+        void_reason: str | None = None,
+        rejected_cooldown_days: float = 7.0,
+    ) -> dict[str, Any]:
+        """Atomically transition an approval status using expected_old_status guard."""
+        result = self._rpc(
+            "vulnflow_transition_approval_status",
+            {
+                "p_approval_request_id": approval_request_id,
+                "p_expected_old_status": expected_old_status,
+                "p_new_status": new_status,
+                "p_merged_sha": merged_sha,
+                "p_void_reason": void_reason,
+                "p_rejected_cooldown_days": rejected_cooldown_days,
+            },
+        )
+        return result if isinstance(result, dict) else {"transitioned": False}
+
+    def list_syncable_approvals(
+        self, repo_path: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List pending/approved approvals to sync against GitHub PRs and TTL."""
+        result = self._rpc(
+            "vulnflow_list_syncable_approvals",
+            {
+                "p_organization_slug": self.config.organization_slug,
+                "p_repository_key": (
+                    self._repo_key(repo_path, allow_explicit=True) if repo_path else None
+                ),
+            },
+        )
+        if not isinstance(result, list):
+            return []
+        return [item for item in result if isinstance(item, dict)]
+
+    def update_plan_lifecycle(
+        self,
+        *,
+        repo_path: str | None,
+        plan_id: str,
+        lifecycle_status: str,
+    ) -> None:
+        """Persist per-plan lifecycle status to Supabase."""
+        self._rpc(
+            "vulnflow_update_plan_lifecycle",
+            {
+                "p_organization_slug": self.config.organization_slug,
+                "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
+                "p_plan_id": plan_id,
+                "p_lifecycle_status": lifecycle_status,
+            },
+        )
 
     def get_plan_approval(self, plan_id: str, repo_path: str | None) -> dict[str, Any]:
         """Return the current request and latest decision linked to a plan."""

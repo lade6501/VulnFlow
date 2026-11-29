@@ -22,7 +22,7 @@ Paths are relative to `src/vulnflow/` unless they start with `api/`, `ui/`, `har
 
 ## Scope boundaries
 
-**In scope:** all features F01 to F43 below.
+**In scope:** all features F01 to F44 below.
 
 **Out of scope (do not build, do not scaffold, do not stub):**
 
@@ -104,6 +104,7 @@ Paths are relative to `src/vulnflow/` unless they start with `api/`, `ui/`, `har
 | F35 | Evaluation harness | P5 | `evals/` | F22 | `make eval` runs all scenarios and writes metrics: auto-fix rate, dedupe ratio, time to verified fix, policy violations, bad-fix rate, cost per finding | todo |
 | F42 | LLM provider abstraction | P1 | `llm/` | F04, F31 | At least two providers selectable by config; structured outputs validated; outbound prompts pass the redaction guard; usage reported to tracing; record and replay works in tests | done |
 | F43 | Enterprise run reporting & AI remediation intelligence | P4 | `contracts/report.py`, `reporting/`, `cli.py`, `store/run_store.py` | F05, F07, F09, F22, F31, F32, F42 | One evidence-backed `RunReport` snapshot renders secure HTML, Markdown, and JSON; execution claims require successful audit evidence; advisory claims are validated; CLI output options preserve execution exit codes; reporting contract, integration, and security tests pass | done |
+| F44 | Cross-run PR reconciliation and approval lifecycle | P4 | `orchestrator/identity.py`, `orchestrator/reconcile.py`, `orchestrator/approval.py`, `orchestrator/nodes.py`, `orchestrator/routing.py`, `orchestrator/graph.py`, `mcp_servers/external.py`, `mcp_servers/git_server.py`, `store/supabase_store.py`, `supabase/migrations/`, `reporting/`, `cli.py` | F19, F21, F22, F32, F43 | Reconcile detects open/merged/closed PRs and bot vs human commits across runs; `pr_create` is idempotent against GitHub; `--force-with-lease` only for bot commits; approvals are single-use (`consumed`, `void`, `expired`, `superseded`); `vulnflow reconcile` syncs GitHub state to DB | done |
 
 ## 3.8 User interface
 
@@ -157,3 +158,4 @@ Record changes to this file here (date, ID, what changed, who). Adding, removing
 | 2026-11-21 | F43 | Implement canonical evidence-backed JSON, HTML, and Markdown reporting; status remains todo because repository-wide ruff/mypy baselines and the missing make test target block the definition of done | Agent |
 | 2026-11-22 | F43 | Complete canonical enterprise reporting, deterministic builder, advisory validation, CLI output isolation, and security test suite; all 70 tests pass | Agent |
 | 2026-11-22 | F43-EXT | Implement autonomous code refactoring via FixerAgent (Capability 1) and multi-dependency campaign PRs (Capability 2); 79 tests pass | Agent |
+| 2026-11-29 | F44 | Implement cross-run PR reconciliation (`reconcile` node, stable `plan_key`/fingerprint/markers, GitHub-backed idempotent `pr_create` & `--force-with-lease`) and single-use approval lifecycle (`consumed`, `void`, `expired`, `superseded`, `sync_approvals_with_github`, `vulnflow reconcile`); 180 tests pass | Agent |

@@ -60,12 +60,31 @@ class RunStore:
             "error": state.error,
             "blocking_reason": state.blocking_reason,
             "exception_ticket": state.exception_ticket,
+            "reconcile_outcome": state.reconcile_outcome,
+            "reconcile_outcomes": state.reconcile_outcomes,
+            "reconciliations": state.reconciliations,
             "exit_code": None if state.terminal_status == "queued" else state.exit_code,
             "terminal_status": state.terminal_status,
         }
         data = {
             "run_id": state.run_id,
             "terminal_status": state.terminal_status,
+            "reconcile_outcome": state.reconcile_outcome,
+            "reconcile_outcomes": state.reconcile_outcomes,
+            "plan_lifecycles": {p.id: p.lifecycle_status for p in state.plans},
+            "plans": [
+                {
+                    "id": p.id,
+                    "plan_key": p.plan_key,
+                    "fingerprint": p.fingerprint,
+                    "target_package": p.target_package,
+                    "lifecycle_status": p.lifecycle_status,
+                    "reconcile_outcome": p.reconcile_outcome,
+                    "pr_number": p.existing_pr_number,
+                    "pr_url": p.existing_pr_url,
+                }
+                for p in state.plans
+            ],
             "exit_code": None if state.terminal_status == "queued" else state.exit_code,
             "repo_path": state.repo_path,
             "mode": state.mode,

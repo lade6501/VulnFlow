@@ -142,6 +142,8 @@ def _print_execution_summary(result: VulnFlowState) -> None:
     status_badge = console.status_badge(result.terminal_status, result.exit_code)
 
     print(f"  {console.gray('Execution Status:')} {status_badge}")
+    if getattr(result, "reconcile_outcome", None):
+        print(f"  {console.gray('Reconcile Status:')} {console.cyan(str(result.reconcile_outcome))}")
     print(f"  {console.gray('Target Repo:')}      {console.bold(console.white(result.repo_path))}")
     print(f"  {console.gray('Discovered:')}       {console.bold(str(len(result.findings)))} raw findings ({console.green(str(len(result.deduped_findings)))} unique deduped)")
     print(f"  {console.gray('Root Causes:')}      {console.cyan(console.bold(str(len(result.root_cause_groups))))} dependency cluster(s)")
@@ -201,6 +203,12 @@ def _print_execution_summary(result: VulnFlowState) -> None:
             print(f"    • {console.gray('Target Version:')} {console.green(plan.target_version or 'N/A')}")
             print(f"    • {console.gray('Risk Tier:')}      {tier_str} (Requires Approval: {plan.requires_approval})")
             print(f"    • {console.gray('Policy Check:')}   {pol_str}")
+            if plan.reconcile_outcome in {"unchanged", "updated"} and plan.existing_pr_number:
+                print(f"    • {console.gray('Reconciliation:')} {console.cyan(f'fix in progress (PR #{plan.existing_pr_number})')}")
+            elif plan.reconcile_outcome == "failed_verify":
+                print(f"    • {console.gray('Reconciliation:')} {console.red('previous fix merged but finding persists')}")
+            elif plan.reconcile_outcome:
+                print(f"    • {console.gray('Reconciliation:')} {console.dim(plan.reconcile_outcome)}")
             print(f"    • {console.gray('AI Guidance:')}")
             for line in plan.rationale.strip().split("\n"):
                 print(f"        {console.dim(line)}")
@@ -535,6 +543,25 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
     print(f"Run 'vulnflow analyze --repo {repo}' to apply approved plan(s).\n")
     return 0
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    """Sync GitHub PR state and approval lifecycles into the database (no scan, patch, or push)."""
+    from vulnflow.orchestrator.approval import sync_approvals_with_github
+
+    summary = sync_approvals_with_github(
+        repo_path=getattr(args, "repo", "."),
+        repo_slug=getattr(args, "repo_slug", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Reconciled {summary['checked']} approval(s): "
+            f"consumed={summary['consumed']}, voided={summary['voided']}, "
+            f"expired={summary['expired']}, open={summary['open']}, errors={summary['errors']}"
+        )
+    return 1 if summary.get("errors", 0) > 0 else 0
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -877,6 +904,13 @@ def main(argv: list[str] | None = None) -> int:
     p_approve.add_argument("--resume", action="store_true", help="Automatically resume workflow execution on approval")
     p_approve.add_argument("--repo", default=".", help="Repository directory path")
     p_approve.set_defaults(func=cmd_approve)
+
+    # reconcile
+    p_reconcile = subparsers.add_parser("reconcile", help="Sync GitHub PR merge/close status into approval store")
+    p_reconcile.add_argument("--repo", default=".", help="Repository directory path")
+    p_reconcile.add_argument("--repo-slug", default=None, help="Explicit owner/repo slug")
+    p_reconcile.add_argument("--json", action="store_true", help="Output reconciliation summary as JSON")
+    p_reconcile.set_defaults(func=cmd_reconcile)
 
     # audit
     p_audit = subparsers.add_parser("audit", help="Inspect chronological audit trail of a run")

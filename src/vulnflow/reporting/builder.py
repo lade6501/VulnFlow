@@ -785,6 +785,38 @@ def _root_causes(
             else ()
         )
         plan_changes = _file_changes(state, plan.id, execution.patch) if plan else ()
+        rec_entry = next(
+            (
+                rec
+                for rec in state.reconciliations
+                if isinstance(rec, dict) and plan and rec.get("plan_id") == plan.id
+            ),
+            {},
+        )
+        rec_outcome = (
+            getattr(plan, "reconcile_outcome", None)
+            or rec_entry.get("outcome")
+            or (state.reconcile_outcomes.get(plan.id) if plan else None)
+        )
+        rec_pr_number = (
+            getattr(plan, "existing_pr_number", None)
+            or rec_entry.get("pr_number")
+        )
+        rec_pr_url = _safe_external_url(
+            getattr(plan, "existing_pr_url", None) or rec_entry.get("pr_url")
+        )
+        fix_status_note: str | None = None
+        if rec_outcome in {"unchanged", "updated"} and rec_pr_number:
+            fix_status_note = f"fix in progress (PR #{rec_pr_number})"
+            remaining = [
+                f"Review and merge open pull request PR #{rec_pr_number} ({fix_status_note})."
+            ]
+        elif rec_outcome == "failed_verify":
+            fix_status_note = "previous fix merged but finding persists"
+            remaining = [
+                "Investigate persistent finding: previous fix merged but finding persists."
+            ]
+
         actual = tuple(
             f"Modified {change.path}."
             for change in plan_changes
@@ -853,6 +885,10 @@ def _root_causes(
                 actual_execution_steps=actual,
                 verification_results=tuple(verification),
                 remaining_developer_actions=tuple(remaining),
+                reconcile_outcome=rec_outcome,
+                pr_number=rec_pr_number,
+                pr_url=rec_pr_url,
+                fix_status_note=fix_status_note,
             )
         )
     return tuple(reports), expected_cves, finding_cves
@@ -1582,7 +1618,13 @@ def build_run_report(
                 completion_status=CompletionStatus.PENDING,
             )
         )
-    if execution.rescan != StepState.EXECUTED and state.plans:
+    in_progress_roots = [
+        root for root in roots if root.fix_status_note and root.fix_status_note.startswith("fix in progress")
+    ]
+    failed_verify_roots = [
+        root for root in roots if root.reconcile_outcome == "failed_verify"
+    ]
+    if execution.rescan != StepState.EXECUTED and state.plans and not in_progress_roots and not failed_verify_roots:
         actions.append(
             ActionRequired(
                 action_type="execute_rescan",
@@ -1590,6 +1632,17 @@ def build_run_report(
                 description="Run a post-change vulnerability scan before claiming resolution.",
                 required_actor="developer",
                 completion_status=CompletionStatus.PENDING,
+            )
+        )
+    for root in failed_verify_roots:
+        actions.append(
+            ActionRequired(
+                action_type="investigate_persistent_finding",
+                priority="high",
+                target_root_cause=root.root_cause_id,
+                description=f"{root.package}: previous fix merged but finding persists",
+                required_actor="security_reviewer",
+                completion_status=CompletionStatus.FAILED,
             )
         )
     if state.blocking_reason:
@@ -1612,8 +1665,15 @@ def build_run_report(
         else:
             resolved = set(verification.get("resolved_finding_ids", []))
             unresolved_ids = tuple(finding.id for finding in analyzed if finding.id not in resolved)
+    elif failed_verify_roots:
+        unresolved_ids = tuple(
+            fid for root in failed_verify_roots for fid in root.associated_finding_ids
+        )
     unverified = tuple(
-        root.package for root in roots if execution.rescan != StepState.EXECUTED
+        root.package
+        for root in roots
+        if execution.rescan != StepState.EXECUTED
+        and not (root.fix_status_note and root.fix_status_note.startswith("fix in progress"))
     )
     policy = _policy(state)
     source_refs: list[SourceReference] = []
@@ -1674,10 +1734,18 @@ def build_run_report(
         )
     else:
         unknown.append("Planner prompt version and trace reference are unavailable.")
-    summary_sentence = (
+    summary_parts = [
         f"Analyzed {len(analyzed)} finding(s) across {len(roots)} root cause(s); "
         f"{len(verified_cves)} CVE(s) are verified resolved."
-    )
+    ]
+    if in_progress_roots:
+        notes = ", ".join(
+            f"{r.package}: {r.fix_status_note}" for r in in_progress_roots[:3] if r.fix_status_note
+        )
+        summary_parts.append(f"Open PR tracking: {notes}.")
+    if failed_verify_roots:
+        summary_parts.append("Previous fix merged but finding persists.")
+    summary_sentence = " ".join(summary_parts)
     prs_data = _build_pull_requests(state, execution)
     patches_data = _build_applied_patches(state, execution)
     campaigns_data = _build_campaigns(state, prs_data, execution, fixes)
@@ -1702,6 +1770,8 @@ def build_run_report(
             outcome=outcome,
             exit_code=state.exit_code,
             repo_changes=repo_changes,
+            reconcile_outcome=state.reconcile_outcome,
+            reconcile_outcomes=dict(state.reconcile_outcomes),
         ),
         executive_summary=ExecutiveSummary(
             summary_sentence=summary_sentence,

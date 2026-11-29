@@ -104,7 +104,8 @@ def generate_markdown_report(
         f"{escape_markdown(header.repository_name)} · Run `{escape_markdown(header.run_id)}`",
         "",
         f"Mode `{header.execution_mode.value}` · Exit code `{header.exit_code}` · "
-        f"Repository changes `{header.repo_changes.value}`",
+        f"Repository changes `{header.repo_changes.value}`"
+        + (f" · Reconcile `{escape_markdown(header.reconcile_outcome)}`" if header.reconcile_outcome else ""),
         "",
         "[Technical evidence](technical-report.html) · [Run data](run-report.json)",
         "",
@@ -181,7 +182,23 @@ def generate_markdown_report(
                 f"  - Branch: `{escape_markdown(pr.branch)}`{commit}; status: `{pr.status}`{pkgs}."
             )
     else:
-        lines.append("- No pull requests were opened in this execution.")
+        in_progress = [
+            root
+            for root in snapshot.root_causes
+            if root.fix_status_note
+        ]
+        if in_progress:
+            for root in in_progress:
+                pkg = escape_markdown(root.package)
+                note = root.fix_status_note or ""
+                if note.startswith("fix in progress") and root.pr_number and root.pr_url:
+                    lines.append(f"- 🔄 **{pkg}** — [fix in progress (PR #{int(root.pr_number)})]({root.pr_url})")
+                elif note.startswith("fix in progress") and root.pr_number:
+                    lines.append(f"- 🔄 **{pkg}** — fix in progress (PR #{int(root.pr_number)})")
+                else:
+                    lines.append(f"- ⚠️ **{pkg}** — previous fix merged but finding persists")
+        else:
+            lines.append("- No pull requests were opened in this execution.")
     lines.append("")
 
     lines.extend(
@@ -225,6 +242,11 @@ def generate_markdown_report(
                     f"- Why selected: {escape_markdown(root.risk_reason)}",
                     f"- Risk tier: `{escape_markdown(root.risk_tier)}`.",
                     f"- Policy status: `{escape_markdown(snapshot.policy_and_compliance.policy_status)}`.",
+                    *(
+                        [f"- Remediation status: {escape_markdown(root.fix_status_note)}."]
+                        if root.fix_status_note
+                        else []
+                    ),
                     "",
                 ]
             )

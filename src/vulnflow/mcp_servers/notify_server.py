@@ -136,15 +136,18 @@ class NotifyServer:
         pending_plans: list[dict[str, Any]],
         channel: str = "slack",
         recipients: Optional[List[str]] = None,
+        previously_approved_plans: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """
         MCP tool: send_run_digest - Dispatches a consolidated digest via Resend HTML email
         and/or Slack/local record.
         """
+        prev_approved = list(previously_approved_plans or [])
         logger.info(
-            "Dispatching consolidated run digest for %s (approved=%d, pending=%d) to %s",
+            "Dispatching consolidated run digest for %s (auto_approved=%d, previously_approved=%d, pending=%d) to %s",
             run_id,
             len(approved_plans),
+            len(prev_approved),
             len(pending_plans),
             channel,
         )
@@ -195,6 +198,7 @@ class NotifyServer:
                     run_id=run_id,
                     repo=token_repo,
                     approved_plans=approved_plans,
+                    previously_approved_plans=prev_approved,
                     pending_plans=pending_plans,
                     reviewer=reviewer_identity,
                     reviewer_group=grp,
@@ -206,6 +210,7 @@ class NotifyServer:
                     run_id=run_id,
                     repo=token_repo,
                     approved_plans=approved_plans,
+                    previously_approved_plans=prev_approved,
                     pending_plans=pending_plans,
                     reviewer=reviewer_identity,
                     reviewer_group=grp,
@@ -226,17 +231,19 @@ class NotifyServer:
                 email_deliveries.append(res)
 
         safe_repo = redact_secrets(str(repo))
+        prev_suffix = f", {len(prev_approved)} previously approved" if prev_approved else ""
         record: Dict[str, Any] = {
             "status": "dispatched",
             "channel": "resend" if any(d.get("status") == "sent" for d in email_deliveries) else channel,
             "run_id": run_id,
             "repo": safe_repo,
             "auto_approved_count": len(approved_plans),
+            "previously_approved_count": len(prev_approved),
             "pending_review_count": len(pending_plans),
             "pending_plans": pending_items,
             "digest_message": (
                 f"🛡️ VulnFlow Governance Digest for {safe_repo}: "
-                f"{len(approved_plans)} auto-approved, {len(pending_plans)} awaiting review."
+                f"{len(approved_plans)} auto-approved{prev_suffix}, {len(pending_plans)} awaiting review."
             ),
         }
         if email_deliveries:

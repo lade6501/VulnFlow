@@ -588,3 +588,82 @@ def test_split_github_actions_and_remote_api_workflow_dispatch(
         "ref": "feat/auth-fix",
         "inputs": {"run_id": "RUN-ci-split-02", "plan_ids": "PLAN-split-2"},
     }
+
+
+def test_approve_node_separates_previously_approved_from_auto_approved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Previously human-approved secrets must appear under Previously Approved, never Auto-Approved."""
+    from vulnflow.orchestrator.nodes import approve_node
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_sep_123")
+    monkeypatch.setenv("VULNFLOW_NOTIFY_EMAILS", "sec@acme.example")
+    monkeypatch.setenv("VULNFLOW_APPROVAL_SIGNING_SECRET", "sep-hmac-secret")
+    monkeypatch.setenv("VULNFLOW_NOTIFY_CHANNELS", "email")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+
+    gate = ApprovalGate(persistence_file=tmp_path / ".vulnflow" / "approvals.json")
+    secret_plan = RemediationPlan(
+        id="PLAN-sec-reused",
+        finding_ids=["FND-S1"],
+        root_cause_id="PKG-secret:credentials",
+        action=RemediationAction.ROTATE,
+        target_package="secret:credentials",
+        target_version="env-var",
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+    )
+    review_plan = RemediationPlan(
+        id="PLAN-mongoose-new",
+        finding_ids=["FND-M1"],
+        root_cause_id="PKG-npm:mongoose",
+        action=RemediationAction.BUMP,
+        target_package="npm:mongoose",
+        target_version="9.11.4",
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+    )
+    gate.record_decision(
+        plan_id=secret_plan.id,
+        approved=True,
+        reviewer="sec@acme.example",
+        reviewer_group="security",
+        reason="Rotated previously",
+        repo_path=str(tmp_path),
+    )
+
+    state = VulnFlowState(
+        run_id="RUN-sep-01",
+        repo_path=str(tmp_path),
+        plans=[secret_plan, review_plan],
+    )
+    captured_emails: List[Dict[str, Any]] = []
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"id": "re_sep_1"}).encode("utf-8")
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
+        captured_emails.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    with (
+        patch("vulnflow.orchestrator.nodes.global_approval_gate", gate),
+        patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+    ):
+        approve_node(state)
+
+    assert len(captured_emails) == 1
+    html_body = captured_emails[0]["html"]
+    text_body = captured_emails[0]["text"]
+    assert "<strong>Previously Approved (1):</strong> secret:credentials" in html_body
+    assert "<strong>Auto-Approved" not in html_body
+    assert "Auto-Approved: 0 | Previously Approved: 1" in text_body

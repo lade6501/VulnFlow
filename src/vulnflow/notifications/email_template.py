@@ -49,6 +49,7 @@ def render_approval_digest_html(
     git_ref: Optional[str] = None,
     ui_base_url: str = "http://localhost:8000",
     signing_secret: Optional[str] = None,
+    previously_approved_plans: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     Render a responsive, inline-styled HTML approval digest email.
@@ -237,6 +238,8 @@ def render_approval_digest_html(
             "</div>"
         )
 
+    prev_approved = list(previously_approved_plans or [])
+
     auto_section = ""
     if approved_plans:
         auto_names = ", ".join(
@@ -245,10 +248,54 @@ def render_approval_digest_html(
         )
         extra_auto = f" (+{len(approved_plans) - 8} more)" if len(approved_plans) > 8 else ""
         auto_section = (
-            '<div style="margin-top:18px;padding:12px 14px;background:#ecfdf5;border:1px solid #a7f3d0;'
+            '<div style="margin-top:14px;padding:12px 14px;background:#ecfdf5;border:1px solid #a7f3d0;'
             'border-radius:6px;font-size:12px;color:#065f46;">'
             f"<strong>Auto-Approved ({len(approved_plans)}):</strong> {auto_names}{extra_auto}"
             "</div>"
+        )
+
+    prev_section = ""
+    if prev_approved:
+        prev_names = ", ".join(
+            _esc(p.get("target_package") or p.get("root_cause_id") or "package", 40)
+            for p in prev_approved[:8]
+        )
+        extra_prev = f" (+{len(prev_approved) - 8} more)" if len(prev_approved) > 8 else ""
+        prev_section = (
+            '<div style="margin-top:14px;padding:12px 14px;background:#eff6ff;border:1px solid #bfdbfe;'
+            'border-radius:6px;font-size:12px;color:#1e3a8a;">'
+            f"<strong>Previously Approved ({len(prev_approved)}):</strong> {prev_names}{extra_prev}"
+            "</div>"
+        )
+
+    if prev_approved:
+        kpi_cells = (
+            '<td width="33%" style="padding:12px;background:#fef3c7;border-radius:8px;border:1px solid #fde68a;">'
+            '<div style="font-size:11px;text-transform:uppercase;color:#92400e;font-weight:700;">Pending Review</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#78350f;">{len(pending_plans)}</div>'
+            "</td>"
+            '<td width="10"></td>'
+            '<td width="33%" style="padding:12px;background:#eff6ff;border-radius:8px;border:1px solid #bfdbfe;">'
+            '<div style="font-size:11px;text-transform:uppercase;color:#1d4ed8;font-weight:700;">Previously Approved</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#1e3a8a;">{len(prev_approved)}</div>'
+            "</td>"
+            '<td width="10"></td>'
+            '<td width="33%" style="padding:12px;background:#ecfdf5;border-radius:8px;border:1px solid #a7f3d0;">'
+            '<div style="font-size:11px;text-transform:uppercase;color:#065f46;font-weight:700;">Auto-Approved</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#064e3b;">{len(approved_plans)}</div>'
+            "</td>"
+        )
+    else:
+        kpi_cells = (
+            '<td width="50%" style="padding:12px;background:#fef3c7;border-radius:8px;border:1px solid #fde68a;">'
+            '<div style="font-size:11px;text-transform:uppercase;color:#92400e;font-weight:700;">Pending Review</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#78350f;">{len(pending_plans)}</div>'
+            "</td>"
+            '<td width="12"></td>'
+            '<td width="50%" style="padding:12px;background:#ecfdf5;border-radius:8px;border:1px solid #a7f3d0;">'
+            '<div style="font-size:11px;text-transform:uppercase;color:#065f46;font-weight:700;">Auto-Approved</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#064e3b;">{len(approved_plans)}</div>'
+            "</td>"
         )
 
     actions_header = (
@@ -295,15 +342,7 @@ def render_approval_digest_html(
             <td style="padding:20px 24px;">
               <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:16px;">
                 <tr>
-                  <td width="50%" style="padding:12px;background:#fef3c7;border-radius:8px;border:1px solid #fde68a;">
-                    <div style="font-size:11px;text-transform:uppercase;color:#92400e;font-weight:700;">Pending Review</div>
-                    <div style="font-size:24px;font-weight:800;color:#78350f;">{len(pending_plans)}</div>
-                  </td>
-                  <td width="12"></td>
-                  <td width="50%" style="padding:12px;background:#ecfdf5;border-radius:8px;border:1px solid #a7f3d0;">
-                    <div style="font-size:11px;text-transform:uppercase;color:#065f46;font-weight:700;">Auto-Approved</div>
-                    <div style="font-size:24px;font-weight:800;color:#064e3b;">{len(approved_plans)}</div>
-                  </td>
+                  {kpi_cells}
                 </tr>
               </table>
 
@@ -314,6 +353,7 @@ def render_approval_digest_html(
               {secret_notice}
               {pending_table}
               {overflow_banner}
+              {prev_section}
               {auto_section}
 
               <div style="margin-top:20px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;line-height:1.5;">
@@ -341,9 +381,11 @@ def render_approval_digest_text(
     git_ref: Optional[str] = None,
     ui_base_url: str = "http://localhost:8000",
     signing_secret: Optional[str] = None,
+    previously_approved_plans: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Render a plain-text fallback version of the batch approval digest."""
     base_url = (ui_base_url or "http://localhost:8000").rstrip("/")
+    prev_approved = list(previously_approved_plans or [])
     pending_ids = [_plan_id(p, i) for i, p in enumerate(pending_plans)]
     review_url = f"{base_url}/approvals"
     if signing_secret and pending_ids:
@@ -359,10 +401,11 @@ def render_approval_digest_text(
         )
         review_url = _action_url(base_url, tok)
 
+    prev_text = f" | Previously Approved: {len(prev_approved)}" if prev_approved else ""
     lines = [
         f"VulnFlow Governance Digest - {redact_secrets(repo)} ({run_id})",
         f"Approver Group: {reviewer_group}",
-        f"Pending Review: {len(pending_plans)} | Auto-Approved: {len(approved_plans)}",
+        f"Pending Review: {len(pending_plans)} | Auto-Approved: {len(approved_plans)}{prev_text}",
         "",
     ]
     for i, plan in enumerate(pending_plans[:MAX_INLINE_PLANS]):

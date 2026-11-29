@@ -128,7 +128,9 @@ def _header(
         f'<p class="eyebrow">{_icon("shield")} VulnFlow · {_escape(view)}</p>'
         f'<h1>{_escape(title)}</h1><p class="hero-meta"><strong>{_escape(header.repository_name)}</strong>'
         f'<code>{_escape(header.run_id)}</code></p></div>'
-        f'<div class="outcome"><span class="outcome-label">Run outcome</span>{_badge(header.outcome)}</div></header>'
+        f'<div class="outcome"><span class="outcome-label">Run outcome</span>{_badge(header.outcome)}'
+        + (f' {_badge(header.reconcile_outcome)}' if header.reconcile_outcome else '')
+        + '</div></header>'
         f'<nav class="report-nav" aria-label="Report sections">{nav}'
         f'<a class="switch-link" href="{alternate_path}">{_escape(alternate_label)} '
         f'{_icon("arrow")}</a></nav>'
@@ -293,7 +295,12 @@ def _root_sections(report: RunReport) -> str:
             f"<dt>Installed and target</dt><dd>{_escape(root.installed_version)} → {_escape(root.target_version)}</dd>"
             f"<dt>Dependency chain</dt><dd>{_escape(' → '.join(root.dependency_chain) or 'Unknown')}</dd>"
             f"<dt>CVEs</dt><dd>{_escape(', '.join(root.associated_cves) or 'Unknown')}</dd>"
-            f"<dt>Risk reason</dt><dd>{_escape(root.risk_reason)}</dd></dl>"
+            + (
+                f"<dt>Status</dt><dd>{_escape(root.fix_status_note)}</dd>"
+                if root.fix_status_note
+                else ""
+            )
+            + f"<dt>Risk reason</dt><dd>{_escape(root.risk_reason)}</dd></dl>"
             f"<h3>Recommended change</h3><p>{_escape(root.recommended_change)}</p>"
             + _accordion("AI security intelligence", insight_items or '<p class="muted">Not evaluated.</p>')
             + _accordion("Advisory evidence and alternatives", advisory_table + "<h3>Alternatives</h3>" + options_table)

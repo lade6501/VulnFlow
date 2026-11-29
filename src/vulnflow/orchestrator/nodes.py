@@ -27,6 +27,8 @@ from vulnflow.agents.verifier import default_verifier_agent
 from vulnflow.contracts.finding import Finding, FindingType
 from vulnflow.contracts.policy import PolicyStatus
 from vulnflow.contracts.remediation_plan import (
+    PlanLifecycleStatus,
+    ReconcileOutcome,
     RemediationAction,
     RemediationPlan,
     RiskTier,
@@ -43,7 +45,17 @@ from vulnflow.mcp_servers.registry_server import registry_check
 from vulnflow.mcp_servers.scan_server import scan_server
 from vulnflow.mcp_servers.ticket_server import ticket_server
 from vulnflow.observability.tracing import trace_span
-from vulnflow.orchestrator.approval import global_approval_gate, save_run_state
+from vulnflow.orchestrator.approval import (
+    global_approval_gate,
+    save_run_state,
+    transition_plan_lifecycle,
+)
+from vulnflow.orchestrator.identity import (
+    assign_plan_identity,
+    build_pr_marker,
+    resolve_repo_id,
+)
+from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES
 from vulnflow.policy.engine import default_policy_engine
 from vulnflow.reporting.pr_comment import format_campaign_pr_body, format_pr_body
 from vulnflow.store.run_store import default_run_store
@@ -495,11 +507,15 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
     state.current_node = "approve"
     with trace_span("orchestrator.node.approve", {"run_id": state.run_id}):
         approved: list[RemediationPlan] = []
+        auto_approved: list[RemediationPlan] = []
+        manually_approved: list[RemediationPlan] = []
         rejected: list[RemediationPlan] = []
         pending_review: list[RemediationPlan] = []
         newly_requested: list[RemediationPlan] = []
 
         for p in state.plans:
+            if p.reconcile_outcome in NON_ACTIONABLE_OUTCOMES:
+                continue
             tier_val = (
                 p.risk_tier.value if hasattr(p.risk_tier, "value") else str(p.risk_tier)
             )
@@ -516,7 +532,27 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
             if approval_status == "approved" or global_approval_gate.is_approved(
                 p.id, repo_path=state.repo_path
             ):
+                applied_pr_num = approval_result.get("applied_pr_number") if isinstance(approval_result, dict) else None
+                applied_pr_url = approval_result.get("applied_pr_url") if isinstance(approval_result, dict) else None
+                if applied_pr_num and p.reconcile_outcome not in {
+                    ReconcileOutcome.UPDATED.value,
+                    ReconcileOutcome.RESUMED.value,
+                }:
+                    p.reconcile_outcome = ReconcileOutcome.UNCHANGED.value
+                    p.existing_pr_number = applied_pr_num
+                    p.existing_pr_url = applied_pr_url
+                    state.reconcile_outcomes[p.id] = ReconcileOutcome.UNCHANGED.value
+                    transition_plan_lifecycle(
+                        state,
+                        p,
+                        PlanLifecycleStatus.PR_OPEN,
+                        actor="approval_gate",
+                        pr_number=applied_pr_num,
+                        reason="Approved plan already has an open PR",
+                    )
+                    continue
                 approved.append(p)
+                manually_approved.append(p)
                 p.requires_approval = False
                 dec = (
                     approval_result.get("decision")
@@ -527,6 +563,13 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                     )
                 ) or {}
                 reviewer = str(dec.get("reviewer") or "human-reviewer")
+                transition_plan_lifecycle(
+                    state,
+                    p,
+                    PlanLifecycleStatus.APPROVED,
+                    actor=reviewer,
+                    reason=str(dec.get("reason") or "Approved by reviewer"),
+                )
                 state.append_audit(
                     "PLAN_MANUALLY_APPROVED",
                     reviewer,
@@ -552,6 +595,13 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                     )
                 ) or {}
                 reviewer = str(dec.get("reviewer") or "human-reviewer")
+                transition_plan_lifecycle(
+                    state,
+                    p,
+                    PlanLifecycleStatus.CLOSED_REJECTED,
+                    actor=reviewer,
+                    reason=str(dec.get("reason") or "Rejected by reviewer"),
+                )
                 state.append_audit(
                     "PLAN_MANUALLY_REJECTED",
                     reviewer,
@@ -580,6 +630,14 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                 or getattr(state, "auto_approve", False)
             ):
                 approved.append(p)
+                auto_approved.append(p)
+                transition_plan_lifecycle(
+                    state,
+                    p,
+                    PlanLifecycleStatus.APPROVED,
+                    actor="policy_engine",
+                    reason="Auto-approved by policy",
+                )
                 state.append_audit(
                     "PLAN_AUTO_APPROVED",
                     "policy_engine",
@@ -593,6 +651,13 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                 pending_review.append(p)
                 if not approval_result.get("reused", False):
                     newly_requested.append(p)
+                transition_plan_lifecycle(
+                    state,
+                    p,
+                    PlanLifecycleStatus.AWAITING_APPROVAL,
+                    actor="policy_engine",
+                    reason="Awaiting human security approval",
+                )
                 state.append_audit(
                     "APPROVAL_REQUESTED",
                     "policy_engine",
@@ -610,7 +675,8 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                 digest_res = notify_server.send_run_digest(
                     run_id=state.run_id,
                     repo=state.repo_path,
-                    approved_plans=[p.to_dict() for p in approved],
+                    approved_plans=[p.to_dict() for p in auto_approved],
+                    previously_approved_plans=[p.to_dict() for p in manually_approved],
                     pending_plans=[p.to_dict() for p in newly_requested],
                     channel=os.getenv("VULNFLOW_NOTIFY_CHANNELS", "auto"),
                 )
@@ -619,6 +685,8 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                     "notify_server",
                     {
                         "approved_count": len(approved),
+                        "auto_approved_count": len(auto_approved),
+                        "previously_approved_count": len(manually_approved),
                         "pending_count": len(newly_requested),
                         "channel": digest_res.get("channel"),
                         "email_delivery": digest_res.get("email_delivery"),
@@ -827,21 +895,54 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
             )
             return True
 
-        # Partition plans by remediation type
-        dep_plans = [
+        # Partition plans by remediation type (excluding non-actionable reconciled plans)
+        actionable_approved = [
             p
             for p in state.approved_plans
+            if p.reconcile_outcome not in NON_ACTIONABLE_OUTCOMES
+        ]
+        dep_plans = [
+            p
+            for p in actionable_approved
             if p.action in (RemediationAction.BUMP, RemediationAction.REPLACE)
             and (p.target_version or p.action == RemediationAction.REPLACE)
         ]
         rotate_plans = [
-            p for p in state.approved_plans if p.action == RemediationAction.ROTATE
+            p for p in actionable_approved if p.action == RemediationAction.ROTATE
         ]
+
+        def _should_replace_branch(branch: str, target_plans: list[RemediationPlan]) -> bool:
+            if branch in state.created_branches:
+                return True
+            if any(
+                pl.reconcile_outcome in {"updated", "resumed"} for pl in target_plans
+            ):
+                return True
+            return git_server.git_has_branch(branch, worktree)
 
         # Multi-dependency campaign batching (Capability 2)
         if len(dep_plans) > 1:
-            campaign_branch = f"vulnflow/campaign-{state.run_id[:8]}"
-            _create_branch(campaign_branch)
+            reconciled_branch = next(
+                (
+                    p.branch_name
+                    for p in dep_plans
+                    if p.branch_name and p.branch_name.startswith("vulnflow/campaign-")
+                ),
+                None,
+            )
+            campaign_branch = reconciled_branch or f"vulnflow/campaign-{state.run_id[:8]}"
+            _require_tool_status(
+                git_server.git_branch(
+                    campaign_branch,
+                    worktree,
+                    base_branch=base_branch,
+                    replace_existing=_should_replace_branch(campaign_branch, dep_plans),
+                ),
+                "created",
+                f"Create branch {campaign_branch}",
+            )
+            if campaign_branch not in state.created_branches:
+                state.created_branches.append(campaign_branch)
             state.append_audit(
                 "BRANCH_CREATED",
                 "git_server",
@@ -876,10 +977,21 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
 
         elif len(dep_plans) == 1:
             p = dep_plans[0]
-            branch_name = (
+            branch_name = p.branch_name or (
                 f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('PKG-', '')}"
             )
-            _create_branch(branch_name)
+            _require_tool_status(
+                git_server.git_branch(
+                    branch_name,
+                    worktree,
+                    base_branch=base_branch,
+                    replace_existing=_should_replace_branch(branch_name, [p]),
+                ),
+                "created",
+                f"Create branch {branch_name}",
+            )
+            if branch_name not in state.created_branches:
+                state.created_branches.append(branch_name)
             state.append_audit(
                 "BRANCH_CREATED",
                 "git_server",
@@ -910,8 +1022,19 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
         # Secret rotation plans
         for p in rotate_plans:
             clean_name = p.root_cause_id.replace(":", "-").replace("PKG-", "")
-            branch_name = f"vulnflow/fix-{clean_name}"
-            _create_branch(branch_name)
+            branch_name = p.branch_name or f"vulnflow/fix-{clean_name}"
+            _require_tool_status(
+                git_server.git_branch(
+                    branch_name,
+                    worktree,
+                    base_branch=base_branch,
+                    replace_existing=_should_replace_branch(branch_name, [p]),
+                ),
+                "created",
+                f"Create branch {branch_name}",
+            )
+            if branch_name not in state.created_branches:
+                state.created_branches.append(branch_name)
             state.append_audit(
                 "BRANCH_CREATED",
                 "git_server",
@@ -1189,6 +1312,16 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                 continue
 
             # Multi-dependency campaign PR format vs single-plan PR
+            repo_id = resolve_repo_id(state.repo_path)
+            markers: list[str] = []
+            for plan_item in branch_plans:
+                if not plan_item.plan_key or not plan_item.fingerprint:
+                    assign_plan_identity(plan_item, repo_id=repo_id)
+                if plan_item.plan_key and plan_item.fingerprint:
+                    markers.append(
+                        build_pr_marker(plan_item.plan_key, plan_item.fingerprint, state.run_id)
+                    )
+
             is_campaign = len(branch_plans) > 1 or any(
                 p.get("is_campaign") for p in b_patches
             )
@@ -1204,10 +1337,14 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                 pr_body = format_campaign_pr_body(
                     plans=branch_plans,
                     verification=VerificationResult.from_dict(verification),
+                    markers=markers or None,
                 )
             else:
                 plan = branch_plans[0]
-                pr_body = format_pr_body(plan=plan)
+                pr_body = format_pr_body(
+                    plan=plan,
+                    marker=markers[0] if markers else None,
+                )
                 if plan.action == RemediationAction.ROTATE:
                     clean_sec = (plan.target_package or plan.root_cause_id).replace(
                         "secret:", ""
@@ -1216,13 +1353,37 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                 else:
                     title = f"fix(deps): bump {plan.target_package or 'dependency'} to {plan.target_version or 'secure'} [VulnFlow]"
 
-            pr_res = git_server.pr_create(
-                branch=branch,
-                title=title,
-                body=pr_body,
-                repo_dir=state.repo_path,
-                expected_revision=verification["revision"],
+            branch_recs = [
+                rec
+                for rec in state.reconciliations
+                if rec.get("plan_id") in branch_plan_ids
+            ]
+            update_existing = any(rec.get("outcome") == "updated" for rec in branch_recs)
+            expected_remote_sha = next(
+                (rec.get("expected_remote_sha") for rec in branch_recs if rec.get("expected_remote_sha")),
+                None,
             )
+            bot_authored_only = all(rec.get("bot_authored_only", True) for rec in branch_recs)
+
+            if update_existing or expected_remote_sha:
+                pr_res = git_server.pr_create(
+                    branch=branch,
+                    title=title,
+                    body=pr_body,
+                    repo_dir=state.repo_path,
+                    expected_revision=verification["revision"],
+                    update_existing=update_existing,
+                    expected_remote_sha=expected_remote_sha,
+                    bot_authored_only=bot_authored_only,
+                )
+            else:
+                pr_res = git_server.pr_create(
+                    branch=branch,
+                    title=title,
+                    body=pr_body,
+                    repo_dir=state.repo_path,
+                    expected_revision=verification["revision"],
+                )
             if pr_res.get("status") != "opened" or not pr_res.get("pr_url"):
                 state.append_audit(
                     "PR_CREATION_FAILED",
@@ -1240,6 +1401,13 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                 )
                 state.blocking_reason = state.error
                 continue
+            for plan_item in branch_plans:
+                global_approval_gate.record_applied_pr(
+                    state,
+                    plan_item,
+                    pr_res.get("pr_number"),
+                    pr_res.get("pr_url"),
+                )
             prs.append(pr_res)
             state.append_audit(
                 "PR_CREATED",
@@ -1251,13 +1419,19 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                     "title": title,
                     "campaign": is_campaign and len(branch_plans) > 1,
                     "plans_count": len(branch_plans),
+                    "updated": bool(pr_res.get("updated")),
+                    "existing": bool(pr_res.get("existing")),
                 },
             )
 
         state.pull_requests = prs
         if prs and len(prs) == len(branch_to_patches):
-            state.terminal_status = "completed"
-            state.exit_code = 0
+            if any(p.reconcile_outcome == "failed_verify" for p in state.plans):
+                state.terminal_status = "failed_verification"
+                state.exit_code = 30
+            else:
+                state.terminal_status = "completed"
+                state.exit_code = 0
         else:
             state.terminal_status = "error"
             state.exit_code = 1

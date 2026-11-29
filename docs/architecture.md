@@ -277,6 +277,8 @@ vulnflow/
 │   ├── orchestrator/              # LangGraph workflow orchestration
 │   │   ├── graph.py
 │   │   ├── nodes.py
+│   │   ├── identity.py            # Stable plan_key, fingerprint, branch, PR marker helpers
+│   │   ├── reconcile.py           # Cross-run GitHub PR/branch reconciliation & sync
 │   │   ├── approval.py            # Interrupt & resume handling
 │   │   └── routing.py             # Conditional risk-tier edges
 │   │
@@ -487,6 +489,7 @@ The VulnFlow implementation encompasses 42 sequential features across eight func
 - **F35**: Evaluation harness (P5 — `evals/`, depends on F22)
 - **F42**: **LLM provider abstraction** (P1 — `src/vulnflow/llm/`, depends on **F04, F31**)
 - **F43**: **Enterprise run reporting & AI remediation intelligence** (P4 — `contracts/report.py`, `reporting/`, `cli.py`, `store/run_store.py`, depends on F05, F07, F09, F22, F31, F32, F42)
+- **F44**: **Cross-run PR reconciliation and approval lifecycle** (P4 — `orchestrator/identity.py`, `orchestrator/reconcile.py`, `orchestrator/approval.py`, `mcp_servers/git_server.py`, `store/supabase_store.py`, `supabase/migrations/`, depends on F19, F21, F22, F32, F43)
 
 ### 3.8 User Interface
 - **F36**: Runs dashboard (P2 — `ui/src/pages/Runs.tsx`, `api/routes/runs.py`, depends on F27)
@@ -545,7 +548,8 @@ does not change the VulnFlow workflow exit code. See [reporting.md](reporting.md
 To maximize developer velocity and minimize review fatigue, VulnFlow provides two advanced remediation intelligence capabilities:
 
 ### 13.1 Multi-Dependency Campaign PRs
-- **Batching & Isolation**: When multiple dependency plans are approved (`len(dep_plans) > 1`), `fix_node` automatically creates a single consolidated campaign branch (`vulnflow/campaign-{run_id[:8]}`) instead of scattering disparate branches across the repository.
+- **Batching & Isolation**: When multiple dependency plans are approved (`len(dep_plans) > 1`), `fix_node` automatically creates a single consolidated campaign branch (`vulnflow/campaign-{campaign_key[:8]}` derived deterministically from sorted `plan_key`s, falling back to `vulnflow/campaign-{run_id[:8]}` when invoked standalone without reconciliation) instead of scattering disparate branches across the repository.
+- **Cross-Run Reconciliation (`reconcile`)**: Before `approve` and `fix`, the `reconcile` node computes deterministic `plan_key` (`sha256(repo_id, root_cause_id, action)`) and `fingerprint` (`sha256(target_package, target_version, action, risk_tier, finding_ids, issue_references)`), embeds hidden PR markers (`<!-- vulnflow:plan_key=<k>;fingerprint=<f>;run=<run_id> -->`), and inspects GitHub PR and branch commit authorship so reruns never duplicate PRs or overwrite human commits.
 - **Atomic Manifest Updates**: All dependency upgrades are applied sequentially and committed together in a unified commit.
 - **Single Pull Request**: `pr_node` synthesizes a single, comprehensive Pull Request using `format_campaign_pr_body`. The PR description features an executive remediation matrix table, cited advisories, collapsible package details, and verified build evidence.
 
