@@ -165,6 +165,18 @@ def _event_payloads(state: VulnFlowState, event_type: str) -> list[dict[str, Any
     ]
 
 
+def _plan_already_handled(state: VulnFlowState, plan: Any) -> bool:
+    """Return True when reconciliation or lifecycle already closed or linked the plan to an open PR."""
+    plan_id = getattr(plan, "id", "")
+    outcome = getattr(plan, "reconcile_outcome", None) or state.reconcile_outcomes.get(
+        plan_id
+    )
+    if outcome in {"unchanged", "skipped_rejected", "skipped_conflict"}:
+        return True
+    lifecycle = getattr(plan, "lifecycle_status", None)
+    return lifecycle in {"pr_open", "merged", "closed_rejected"} and outcome != "updated"
+
+
 def _planner_llm_provenance(
     state: VulnFlowState,
 ) -> tuple[str | None, str | None, TokenUsage, float | None]:
@@ -547,6 +559,9 @@ def _root_causes(
             ),
             None,
         )
+        raw_finding_id_set = {
+            str(item.get("id")) for item in raw_findings if item.get("id")
+        }
         plan = next(
             (
                 candidate
@@ -554,6 +569,7 @@ def _root_causes(
                 if candidate.root_cause_id == group.get("root_cause_id")
                 or candidate.root_cause_id in root_id
                 or root_id in candidate.root_cause_id
+                or any(fid in raw_finding_id_set for fid in (candidate.finding_ids or ()))
             ),
             None,
         )
@@ -1156,6 +1172,24 @@ def _build_campaigns(
 
     sec_plans = [p for p in state.plans if "secret:" in str(p.root_cause_id)]
     if sec_plans:
+        sec_plan = sec_plans[0]
+        sec_branch = getattr(sec_plan, "branch_name", None) or "vulnflow/campaign-secrets"
+        sec_pr = next(
+            (
+                pr
+                for pr in pr_summaries
+                if pr.branch == sec_branch or (pr.title and "secret" in pr.title.lower())
+            ),
+            None,
+        )
+        sec_pr_url = (sec_pr.pr_url if sec_pr else None) or _safe_external_url(
+            getattr(sec_plan, "existing_pr_url", None)
+        )
+        sec_pr_open = bool(
+            sec_pr
+            or getattr(sec_plan, "existing_pr_number", None)
+            or _plan_already_handled(state, sec_plan)
+        )
         sec_applied = any(
             p.id
             in [
@@ -1169,12 +1203,16 @@ def _build_campaigns(
             CampaignSummary(
                 campaign_id="CAMP-SECRETS-01",
                 title="Consolidated Hardcoded Secrets & Credentials Rotation",
-                branch="vulnflow/campaign-secrets",
-                pr_url=None,
+                branch=sec_branch,
+                pr_url=sec_pr_url,
                 packages=("secret:credentials",),
                 plans_count=len(sec_plans),
                 cves_addressed=(),
-                status="applied" if sec_applied else "awaiting_approval",
+                status=(
+                    "opened"
+                    if sec_pr_open
+                    else ("applied" if sec_applied else "awaiting_approval")
+                ),
             )
         )
     return tuple(campaigns)
@@ -1187,7 +1225,10 @@ def _build_approval_groups(state: VulnFlowState) -> tuple[ApprovalGroup, ...]:
     pending = [
         p
         for p in state.plans
-        if p.requires_approval and p.id not in approved_ids and p.id not in rejected_ids
+        if p.requires_approval
+        and p.id not in approved_ids
+        and p.id not in rejected_ids
+        and not _plan_already_handled(state, p)
     ]
     if not pending:
         return ()
@@ -1316,6 +1357,48 @@ def _build_secrets_exposure(state: VulnFlowState) -> tuple[SecretExposureSummary
         None,
     )
     plan_id = sec_plan.id if sec_plan else None
+    sec_pr_num = getattr(sec_plan, "existing_pr_number", None) if sec_plan else None
+    if not sec_pr_num and sec_plan:
+        sec_branch = getattr(sec_plan, "branch_name", None)
+        sec_pr_num = next(
+            (
+                pr.get("pr_number")
+                for pr in state.pull_requests
+                if isinstance(pr, dict)
+                and (
+                    (sec_branch and pr.get("branch") == sec_branch)
+                    or str(pr.get("status", "")).lower() == "opened"
+                    and "secret" in str(pr.get("title", "")).lower()
+                )
+            ),
+            None,
+        )
+    sec_has_open_pr = bool(
+        sec_plan
+        and (
+            sec_pr_num
+            or getattr(sec_plan, "lifecycle_status", None) == "pr_open"
+            or _plan_already_handled(state, sec_plan)
+        )
+    )
+    sec_action = (
+        f"Review and merge open PR #{sec_pr_num} rotating credentials into environment variables"
+        if sec_pr_num
+        else (
+            "Review and merge the open secret-rotation PR, and revoke exposed credentials in upstream consoles"
+            if sec_has_open_pr
+            else "Rotate credentials, revoke token in upstream console, and store in environment variables"
+        )
+    )
+    sec_status = (
+        "pr_open"
+        if sec_has_open_pr
+        else (
+            "pending_approval"
+            if (sec_plan and sec_plan.requires_approval)
+            else "identified"
+        )
+    )
     all_findings = state.deduped_findings or state.findings
     for f in all_findings:
         meta = getattr(f, "metadata", {}) or {}
@@ -1329,17 +1412,19 @@ def _build_secrets_exposure(state: VulnFlowState) -> tuple[SecretExposureSummary
         f_type_str = (
             str(f_type.value) if isinstance(f_type, FindingType) else str(f_type or "")
         )
+        is_vuln = f_type == FindingType.VULN or f_type_str.lower() == "vuln"
         is_secret = (
             f_type == FindingType.SECRET
             or f_type_str.lower() == "secret"
+            or ("secret" in getattr(f, "package", "").lower())
             or (
-                bool(details)
+                not is_vuln
+                and bool(details)
                 and any(
                     k in str(details).lower()
                     for k in ("secret", "password", "key", "credential", "token")
                 )
             )
-            or ("secret" in getattr(f, "package", "").lower())
         )
         if not is_secret:
             continue
@@ -1377,12 +1462,8 @@ def _build_secrets_exposure(state: VulnFlowState) -> tuple[SecretExposureSummary
                 line_number=line_no,
                 finding_id=redact_report_text(f.id),
                 plan_id=plan_id,
-                action_required="Rotate credentials, revoke token in upstream console, and store in environment variables",
-                status=(
-                    "pending_approval"
-                    if (sec_plan and sec_plan.requires_approval)
-                    else "identified"
-                ),
+                action_required=sec_action,
+                status=sec_status,
             )
         )
     return tuple(exposures)
@@ -1606,6 +1687,7 @@ def build_run_report(
         and plan.id not in approved_ids
         and plan.id not in rejected_ids
         and plan.id not in pending_ids
+        and not _plan_already_handled(state, plan)
     )
     for plan in pending_plans:
         actions.append(

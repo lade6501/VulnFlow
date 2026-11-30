@@ -4,6 +4,7 @@ Page monitoring expired packages, policy waivers, and scheduled reviews.
 */
 
 import { useState } from 'react';
+import { PageHeader, StatCard } from '../components/Dashboard';
 import { IconClock, IconAlertTriangle, IconShieldCheck } from '../components/Icons';
 
 interface ExpiryItem {
@@ -40,64 +41,26 @@ export const Expiry: React.FC = () => {
   ]);
 
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
-      <p role="status" className="text-xs text-slate-600">Example records. Live expiry monitoring is unavailable in this view.</p>
-      <div>
-        <h2 className="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
-          <IconClock className="w-5 h-5 text-slate-700" />
-          <span>Credential &amp; Policy Expiry Monitor</span>
-        </h2>
-        <p className="text-xs text-slate-500 mt-1">
-          Proactively monitors expiring secrets, TLS certificates, and temporary policy waivers before scanner flags them.
-        </p>
-      </div>
+    <div className="dashboard-page">
+      <PageHeader title="Expiry & tokens" description="Track expiry windows for credentials, certificates, and policy waivers." />
+      <p role="status" className="dashboard-notice">Example records. Live expiry monitoring is unavailable in this view.</p>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-rose-50/70 border border-rose-200/80 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <h4 className="text-[11px] uppercase font-bold text-rose-800 tracking-wider">
-              Critical Expiry (&le; 7 days)
-            </h4>
-            <IconAlertTriangle className="w-4 h-4 text-rose-600" />
-          </div>
-          <p className="text-2xl font-bold text-rose-900 mt-2">1</p>
-          <p className="text-[11px] text-rose-600 mt-0.5">Requires urgent rotation</p>
-        </div>
-
-        <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <h4 className="text-[11px] uppercase font-bold text-amber-800 tracking-wider">
-              Warning Window (&le; 30 days)
-            </h4>
-            <IconClock className="w-4 h-4 text-amber-600" />
-          </div>
-          <p className="text-2xl font-bold text-amber-900 mt-2">1</p>
-          <p className="text-[11px] text-amber-600 mt-0.5">Renewal tickets queued</p>
-        </div>
-
-        <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <h4 className="text-[11px] uppercase font-bold text-emerald-800 tracking-wider">
-              Healthy Artifacts (&gt; 30 days)
-            </h4>
-            <IconShieldCheck className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="text-2xl font-bold text-emerald-900 mt-2">1</p>
-          <p className="text-[11px] text-emerald-600 mt-0.5">Valid credential state</p>
-        </div>
+        <StatCard label="Within 7 days" value={items.filter((item) => item.daysRemaining <= 7).length} icon={IconAlertTriangle} tone="amber" />
+        <StatCard label="8 to 30 days" value={items.filter((item) => item.daysRemaining > 7 && item.daysRemaining <= 30).length} icon={IconClock} tone="blue" />
+        <StatCard label="Over 30 days" value={items.filter((item) => item.daysRemaining > 30).length} icon={IconShieldCheck} tone="green" />
       </div>
 
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs text-slate-700">
-            <thead className="bg-slate-50/80 border-b border-slate-200 text-[11px] uppercase font-semibold text-slate-500">
+      <div className="dashboard-panel overflow-hidden">
+        <div className="table-scroll" role="region" aria-label="Expiry table" tabIndex={0}>
+          <table className="dashboard-table">
+            <thead>
               <tr>
                 <th className="px-5 py-3">Artifact Name</th>
                 <th className="px-5 py-3">Type</th>
                 <th className="px-5 py-3">Days Remaining</th>
                 <th className="px-5 py-3">Risk Window</th>
                 <th className="px-5 py-3">Expiration Date</th>
-                <th className="px-5 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -127,11 +90,6 @@ export const Expiry: React.FC = () => {
                   </td>
                   <td className="px-5 py-3.5 font-mono text-[11px] text-slate-500">
                     {it.expiresAt}
-                  </td>
-                  <td className="px-5 py-3.5 text-right">
-                    <button className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-900 hover:bg-slate-800 text-white shadow-2xs transition-colors cursor-pointer">
-                      Renew Now
-                    </button>
                   </td>
                 </tr>
               ))}

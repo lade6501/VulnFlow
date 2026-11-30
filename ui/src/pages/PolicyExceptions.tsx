@@ -4,7 +4,7 @@ Page managing temporary policy exceptions and expiration timelines.
 */
 
 import { useState } from 'react';
-import { IconFileText } from '../components/Icons';
+import { PageHeader } from '../components/Dashboard';
 
 interface PolicyException {
   ticketId: string;
@@ -36,22 +36,14 @@ export const PolicyExceptions: React.FC = () => {
   ]);
 
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
-      <p role="status" className="text-xs text-slate-600">Example records. Live policy exception records are unavailable in this view.</p>
-      <div>
-        <h2 className="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
-          <IconFileText className="w-5 h-5 text-slate-700" />
-          <span>Policy Exceptions &amp; Banned Package Waivers</span>
-        </h2>
-        <p className="text-xs text-slate-500 mt-1">
-          Track security exception tickets and manage time-bound policy waivers issued by security review.
-        </p>
-      </div>
+    <div className="dashboard-page">
+      <PageHeader title="Policy exceptions" description="Review exception tickets and time-limited security waivers." />
+      <p role="status" className="dashboard-notice">Example records. Live policy exception records are unavailable in this view.</p>
 
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs text-slate-700">
-            <thead className="bg-slate-50/80 border-b border-slate-200 text-[11px] uppercase font-semibold text-slate-500">
+      <div className="dashboard-panel overflow-hidden">
+        <div className="table-scroll" role="region" aria-label="Policy exceptions table" tabIndex={0}>
+          <table className="dashboard-table">
+            <thead>
               <tr>
                 <th className="px-5 py-3">Ticket ID</th>
                 <th className="px-5 py-3">Package</th>

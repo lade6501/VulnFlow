@@ -46,6 +46,15 @@ NON_ACTIONABLE_OUTCOMES = frozenset(
 )
 
 
+def is_patchable_plan(plan: RemediationPlan) -> bool:
+    """Return True when a plan generates code/dependency changes on a branch."""
+    if plan.reconcile_outcome in NON_ACTIONABLE_OUTCOMES:
+        return False
+    if plan.action in (RemediationAction.BUMP, RemediationAction.REPLACE):
+        return bool(plan.target_version or plan.action == RemediationAction.REPLACE)
+    return plan.action == RemediationAction.ROTATE
+
+
 def _parse_iso_datetime(raw: Optional[str]) -> Optional[datetime]:
     if not raw or not isinstance(raw, str):
         return None
@@ -311,6 +320,8 @@ def reconcile_node(
             plan.existing_pr_number = decision.get("pr_number")
             plan.existing_pr_url = decision.get("pr_url")
             if outcome in (ReconcileOutcome.UNCHANGED.value, ReconcileOutcome.UPDATED.value):
+                if outcome == ReconcileOutcome.UNCHANGED.value:
+                    plan.requires_approval = False
                 global_approval_gate.record_applied_pr(
                     state,
                     plan,
@@ -318,6 +329,7 @@ def reconcile_node(
                     decision.get("pr_url"),
                 )
             elif outcome == ReconcileOutcome.SKIPPED_REJECTED.value:
+                plan.requires_approval = False
                 transition_plan_lifecycle(
                     state,
                     plan,
@@ -325,6 +337,8 @@ def reconcile_node(
                     pr_number=decision.get("pr_number"),
                     reason="Previous PR closed unmerged within cooldown",
                 )
+            elif outcome == ReconcileOutcome.SKIPPED_CONFLICT.value:
+                plan.requires_approval = False
             elif outcome == ReconcileOutcome.FAILED_VERIFY.value:
                 transition_plan_lifecycle(
                     state,

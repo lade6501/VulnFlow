@@ -724,3 +724,85 @@ def test_executive_and_technical_report_split(tmp_path: Path) -> None:
     tech_file_content = (tmp_path / "technical-report.html").read_text(encoding="utf-8")
     assert "Executive Security Intelligence Report" in exec_file_content
     assert "Technical Remediation &amp; Evidence Report" in tech_file_content
+
+
+def test_unchanged_secret_plan_with_open_pr_and_vuln_keyword_filtering() -> None:
+    """Open PR secret plans stay out of pending approvals, and CVEs aren't misclassified as secrets."""
+    secret_finding = Finding(
+        id="FND-SEC-02",
+        type=FindingType.SECRET,
+        scanner="trivy",
+        repo="sample-repo",
+        package="secret:api-key",
+        version="0.0.0",
+        cve=["api-key"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.js", line=10),
+        metadata={"rule_id": "api-key", "fingerprint": "fp-sec-02"},
+    )
+    vuln_finding = Finding(
+        id="FND-VULN-AXIOS",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo="sample-repo",
+        package="npm:axios",
+        version="1.5.1",
+        cve=["CVE-2025-27152"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="package-lock.json"),
+        metadata={"description": "Axios can leak proxy credentials and API token headers."},
+    )
+    sec_plan = RemediationPlan(
+        id="PLAN-SEC-e215df53",
+        finding_ids=[secret_finding.id],
+        root_cause_id="secret:credentials",
+        action=RemediationAction.ROTATE,
+        target_version="env-var",
+        target_package="secret:credentials",
+        branch_name="vulnflow/fix-secret-credentials-e1a2cb5d",
+        reconcile_outcome="unchanged",
+        existing_pr_number=6,
+        existing_pr_url="https://github.com/acme/demo/pull/6",
+        lifecycle_status="pr_open",
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+    )
+    state = VulnFlowState(
+        run_id="RUN-SEC-PR6",
+        repo_path="acme/demo",
+        scanner="trivy",
+        mode="pr",
+        ecosystem="npm",
+        findings=[secret_finding, vuln_finding],
+        deduped_findings=[secret_finding, vuln_finding],
+        root_cause_groups=[
+            {
+                "root_cause_id": "SECRET-api-key",
+                "root_cause_package": "secret:api-key",
+                "is_direct": True,
+                "dependency_chain": ["secret:api-key"],
+                "findings": [secret_finding.to_dict()],
+            }
+        ],
+        plans=[sec_plan],
+        reconcile_outcome="unchanged",
+        reconcile_outcomes={sec_plan.id: "unchanged"},
+        exit_code=0,
+        terminal_status="completed",
+    )
+
+    report = build_run_report(state, generated_at=FIXED_TIME)
+    assert all(a.action_type != "approve_remediation" for a in report.action_required)
+    assert report.approval_groups == ()
+    assert len(report.secrets_exposure) == 1
+    assert report.secrets_exposure[0].finding_id == "FND-SEC-02"
+    assert report.secrets_exposure[0].status == "pr_open"
+    assert "PR #6" in report.secrets_exposure[0].action_required
+    assert report.root_causes[0].reconcile_outcome == "unchanged"
+    assert report.root_causes[0].pr_number == 6
+    sec_campaign = next(
+        c for c in report.remediation_campaigns if c.campaign_id == "CAMP-SECRETS-01"
+    )
+    assert sec_campaign.status == "opened"
+    assert sec_campaign.branch == "vulnflow/fix-secret-credentials-e1a2cb5d"
+    assert sec_campaign.pr_url == "https://github.com/acme/demo/pull/6"

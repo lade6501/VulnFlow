@@ -6,7 +6,9 @@ Defines conditional routing logic across workflow states based on risk.
 from __future__ import annotations
 
 from vulnflow.contracts.policy import PolicyStatus
+from vulnflow.contracts.remediation_plan import RemediationAction
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.orchestrator.reconcile import is_patchable_plan
 
 
 def route_after_policy(state: VulnFlowState) -> str:
@@ -64,9 +66,16 @@ def route_after_reconcile(state: VulnFlowState) -> str:
 
 def route_after_approve(state: VulnFlowState) -> str:
     """Route after approval evaluation: proceed to fix, pause for review, end if reconciled, or halt."""
-    if not state.approved_plans:
+    patchable = [plan for plan in state.approved_plans if is_patchable_plan(plan)]
+    if not patchable:
         if getattr(state, "pending_approval_plans", None):
             return "pause"
+        if state.approved_plans and all(
+            plan.action == RemediationAction.EXCEPTION for plan in state.approved_plans
+        ):
+            state.terminal_status = "completed"
+            state.exit_code = 0
+            return "end"
         if not state.rejected_plans and state.plans and all(
             plan.reconcile_outcome in {"unchanged", "skipped_rejected", "skipped_conflict"}
             for plan in state.plans
