@@ -230,6 +230,20 @@ class VulnFlowWorkflow:
                     )
                     return state
                 elif approve_route == "end":
+                    if state.terminal_status == "completed":
+                        state.append_audit(
+                            "RUN_COMPLETED",
+                            "orchestrator",
+                            {
+                                "run_id": state.run_id,
+                                "terminal_status": state.terminal_status,
+                                "exit_code": state.exit_code,
+                                "reconcile_outcome": state.reconcile_outcome,
+                                "reconcile_outcomes": state.reconcile_outcomes,
+                                "findings_resolved": 0,
+                                "prs_opened": len(state.pull_requests),
+                            },
+                        )
                     langsmith_tracer.end_workflow_run(
                         state.run_id,
                         outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
@@ -418,7 +432,7 @@ def build_graph() -> Any:
         workflow.add_conditional_edges(
             "approve",
             route_after_approve,
-            {"fix": "fix", "exception": "exception", "pause": END},
+            {"fix": "fix", "exception": "exception", "pause": END, "end": END},
         )
         workflow.add_edge("fix", "test")
         workflow.add_conditional_edges(

@@ -625,3 +625,83 @@ def test_run_store_and_api_response_include_plan_lifecycle(tmp_path: Path) -> No
     assert fetched["plans"][0]["lifecycle_status"] == "pr_open"
     assert fetched["reconcile_outcome"] == "unchanged"
     assert listed[0]["plan_lifecycles"] == {"PLAN-api": "pr_open"}
+
+
+def test_approved_exception_plan_records_ticket_and_skips_verify_failure(tmp_path: Path) -> None:
+    """Approving an exception plan must not fail verification with exit code 30."""
+    from vulnflow.contracts.remediation_plan import RemediationAction
+    from vulnflow.orchestrator.graph import VulnFlowWorkflow
+    from vulnflow.orchestrator.nodes import approve_node
+    from vulnflow.orchestrator.routing import route_after_approve
+
+    work, _remote, _base_sha = _init_repo_with_remote(tmp_path)
+    gate = ApprovalGate(persistence_file=work / ".vulnflow" / "approvals.json")
+
+    exc_plan = RemediationPlan(
+        id="PLAN-EXC-1",
+        finding_ids=["FND-EXC-1"],
+        root_cause_id="PKG-npm:cookie-parser",
+        action=RemediationAction.EXCEPTION,
+        target_version=None,
+        target_package="npm:cookie-parser",
+        policy_result=PolicyResult(status="unknown", reason="Requires human authorization"),
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+        rationale="No upstream fix exists.",
+    )
+    pending_plan = _make_review_plan(tmp_path, plan_id="PLAN-PENDING-1")
+
+    state = VulnFlowState(
+        run_id="RUN-EXC-PAUSE",
+        repo_path=str(work),
+        mode="pr",
+        ecosystem="npm",
+        plans=[exc_plan, pending_plan],
+        terminal_status="pending_approval",
+        exit_code=10,
+    )
+    with patch("vulnflow.orchestrator.nodes.global_approval_gate", gate):
+        gate.resolve_plan(state, exc_plan)
+        gate.resolve_plan(state, pending_plan)
+        gate.record_decision(exc_plan.id, True, reviewer="sec", repo_path=str(work))
+        res_paused = approve_node(state)
+
+    assert res_paused.exception_ticket is not None
+    assert res_paused.terminal_status == "pending_approval"
+    assert res_paused.exit_code == 10
+    assert route_after_approve(res_paused) == "pause"
+
+    # When only approved exception plan(s) remain, workflow completes cleanly without exit 30.
+    solo_gate = ApprovalGate(persistence_file=tmp_path / "solo_approvals.json")
+    solo_state = VulnFlowState(
+        run_id="RUN-EXC-ONLY",
+        repo_path=str(work),
+        mode="pr",
+        ecosystem="npm",
+        plans=[
+            RemediationPlan(
+                id="PLAN-EXC-SOLO",
+                finding_ids=["FND-EXC-1"],
+                root_cause_id="PKG-npm:cookie-parser",
+                action=RemediationAction.EXCEPTION,
+                target_version=None,
+                target_package="npm:cookie-parser",
+                policy_result=PolicyResult(status="unknown", reason="Requires human authorization"),
+                risk_tier=RiskTier.REVIEW,
+                requires_approval=True,
+                rationale="No upstream fix exists.",
+            )
+        ],
+        terminal_status="pending_approval",
+        exit_code=10,
+    )
+    with patch("vulnflow.orchestrator.nodes.global_approval_gate", solo_gate):
+        solo_gate.resolve_plan(solo_state, solo_state.plans[0])
+        solo_gate.record_decision("PLAN-EXC-SOLO", True, reviewer="sec", repo_path=str(work))
+        res_done = VulnFlowWorkflow().execute(solo_state)
+
+    assert res_done.terminal_status == "completed"
+    assert res_done.exit_code == 0
+    assert res_done.exception_ticket is not None
+    assert any(e.get("event_type") == "EXCEPTION_ACKNOWLEDGED" for e in res_done.audit_events)
+    assert any(e.get("event_type") == "RUN_COMPLETED" for e in res_done.audit_events)

@@ -167,7 +167,7 @@ def _print_execution_summary(result: VulnFlowState) -> None:
             print(f"        {console.dim('CLI Command:')} {console.green(f'vulnflow approve --plan-id {p.id} --resume --repo {result.repo_path}')}")
             print(f"        {console.dim('Web UI:')}     Open {console.cyan('http://localhost:8000/#/approval')} to authorize with 1 click")
     # 2. Blocking reason and exception guidance if run halted
-    elif result.terminal_status == "blocked_policy" or result.blocking_reason or result.exception_ticket:
+    elif result.terminal_status == "blocked_policy" or result.blocking_reason or (result.exception_ticket and result.exit_code != 0):
         t_id = result.exception_ticket.get("ticket_id", "SEC-UNKNOWN") if result.exception_ticket else "SEC-ESCALATED"
         t_url = result.exception_ticket.get("ticket_url", "#") if result.exception_ticket else "#"
         print(console.section_divider("✖ Policy Safety Gate Blocked Execution (Exit Code: 20)", width=width, color_fn=console.red))

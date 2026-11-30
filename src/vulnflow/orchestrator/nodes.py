@@ -55,7 +55,7 @@ from vulnflow.orchestrator.identity import (
     build_pr_marker,
     resolve_repo_id,
 )
-from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES
+from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES, is_patchable_plan
 from vulnflow.policy.engine import default_policy_engine
 from vulnflow.reporting.pr_comment import format_campaign_pr_body, format_pr_body
 from vulnflow.store.run_store import default_run_store
@@ -515,6 +515,12 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
 
         for p in state.plans:
             if p.reconcile_outcome in NON_ACTIONABLE_OUTCOMES:
+                if p.reconcile_outcome in {
+                    ReconcileOutcome.UNCHANGED.value,
+                    ReconcileOutcome.SKIPPED_REJECTED.value,
+                    ReconcileOutcome.SKIPPED_CONFLICT.value,
+                }:
+                    p.requires_approval = False
                 continue
             tier_val = (
                 p.risk_tier.value if hasattr(p.risk_tier, "value") else str(p.risk_tier)
@@ -717,7 +723,56 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
             },
         )
 
-        if not approved and pending_review:
+        approved_exceptions = [
+            p for p in approved if p.action == RemediationAction.EXCEPTION
+        ]
+        if approved_exceptions:
+            exc_finding_ids = {
+                fid for plan in approved_exceptions for fid in (plan.finding_ids or [])
+            }
+            exc_cves = sorted(
+                {
+                    cve
+                    for finding in (state.deduped_findings or state.findings)
+                    if finding.id in exc_finding_ids
+                    for cve in finding.cve
+                    if cve
+                }
+            )
+            exc_pkgs = sorted(
+                {
+                    plan.target_package or plan.root_cause_id
+                    for plan in approved_exceptions
+                }
+            )
+            exc_reason = (
+                "Approved security exception(s) with no automated fix: "
+                + ", ".join(exc_pkgs)
+            )
+            if state.exception_ticket is None:
+                state.exception_ticket = ticket_server.ticket_create(
+                    "security_exception",
+                    {
+                        "run_id": state.run_id,
+                        "repo": state.repo_path,
+                        "reason": exc_reason,
+                        "target_package": ", ".join(exc_pkgs),
+                        "cves": exc_cves,
+                        "plans": [p.to_dict() for p in approved_exceptions],
+                    },
+                )
+            state.append_audit(
+                "EXCEPTION_ACKNOWLEDGED",
+                "orchestrator",
+                {
+                    "plan_ids": [p.id for p in approved_exceptions],
+                    "target_packages": exc_pkgs,
+                    "ticket": state.exception_ticket,
+                },
+            )
+
+        patchable_approved = [p for p in approved if is_patchable_plan(p)]
+        if not patchable_approved and pending_review:
             state.terminal_status = "pending_approval"
             state.exit_code = 10
             state.blocking_reason = (
@@ -726,7 +781,11 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
             )
             # Persist state so run can be resumed upon approval (F21)
             save_run_state(state, repo_path=state.repo_path)
-        elif approved and state.terminal_status == "pending_approval":
+        elif approved_exceptions and not patchable_approved and not pending_review:
+            state.terminal_status = "completed"
+            state.exit_code = 0
+            state.blocking_reason = None
+        elif patchable_approved and state.terminal_status == "pending_approval":
             state.terminal_status = "running"
             state.exit_code = 0
             state.blocking_reason = None

@@ -5,16 +5,18 @@ Dashboard page showing evidence-backed remediation, verification, and evaluation
 
 import { useEffect, useState } from 'react';
 import { fetchMetrics, type MetricsData } from '../api/client';
+import { PageHeader, RefreshButton, StatCard } from '../components/Dashboard';
 import {
   IconAlertTriangle,
   IconBarChart,
   IconCheckCircle,
+  IconClock,
   IconExternalLink,
-  IconRefresh,
-  IconShield,
+  IconNetwork,
 } from '../components/Icons';
 
 const valueOrDash = (value: number | null, suffix = '') => value === null ? '—' : `${value}${suffix}`;
+const ECOSYSTEM_LABELS: Record<string, string> = { npm: 'npm', pypi: 'PyPI', maven: 'Maven' };
 
 const formatDuration = (seconds: number | null) => {
   if (seconds === null) return '—';
@@ -44,141 +46,127 @@ export const Metrics: React.FC = () => {
     return () => clearTimeout(initialLoad);
   }, []);
 
-  if (loading && !data) {
-    return (
-      <div className="bg-white rounded-xl border border-slate-200 p-12 text-center text-slate-500 shadow-2xs">
-        <div className="inline-block animate-spin rounded-full h-7 w-7 border-2 border-slate-300 border-t-sky-600 mb-3" />
-        <p className="text-xs font-medium text-slate-600">Calculating metrics from persisted run evidence...</p>
-      </div>
-    );
-  }
+  const header = (
+    <PageHeader
+      title="Security metrics"
+      description={data ? `Remediation and verification results from ${data.window.run_count} recorded runs.` : 'Remediation, verification, and evaluation results.'}
+      action={<RefreshButton refreshing={loading} onRefresh={() => void loadMetrics()} />}
+    />
+  );
 
   if (!data) {
     return (
-      <div role="alert" className="bg-rose-50 rounded-xl border border-rose-200 p-8 text-center text-sm text-rose-900">
-        {error || 'No metrics are available.'}
+      <div className="dashboard-page">
+        {header}
+        {loading
+          ? <p role="status" className="dashboard-panel empty-state panel-caption">Calculating metrics from run history…</p>
+          : <p role="alert" className="dashboard-notice" data-tone="red">{error || 'No metrics are available.'}</p>}
       </div>
     );
   }
 
   const kpis = [
     {
-      label: 'Autonomous Fix Rate',
+      label: 'Autonomous fix rate',
       value: valueOrDash(data.kpis.autonomous_fix_rate, '%'),
-      detail: `${data.totals.verified_auto_fixes} verified / ${data.totals.attempted_auto_fixes} attempted AUTO-tier plans`,
-      color: 'text-emerald-600',
+      detail: `${data.totals.verified_auto_fixes} of ${data.totals.attempted_auto_fixes} attempted auto-tier fixes verified`,
+      icon: IconBarChart,
+      tone: 'violet',
     },
     {
-      label: 'Deduplication Ratio',
-      value: valueOrDash(data.kpis.deduplication_ratio, 'x'),
+      label: 'Deduplication ratio',
+      value: valueOrDash(data.kpis.deduplication_ratio, '×'),
       detail: `${data.totals.findings} findings → ${data.totals.deduped_findings} unique`,
-      color: 'text-sky-600',
+      icon: IconNetwork,
+      tone: 'blue',
     },
     {
-      label: 'Avg Time to Verified Fix',
+      label: 'Time to verified fix',
       value: formatDuration(data.kpis.avg_time_to_verified_seconds),
-      detail: 'First-to-last audit event for verified patched runs',
-      color: 'text-purple-600',
+      detail: 'Average for verified patched runs',
+      icon: IconClock,
+      tone: 'amber',
     },
     {
-      label: 'Verification Pass Rate',
+      label: 'Verification pass rate',
       value: valueOrDash(data.kpis.verification_pass_rate, '%'),
-      detail: `${data.kpis.bad_fix_rate ?? 0}% bad-fix rate`,
-      color: 'text-teal-600',
+      detail: data.kpis.bad_fix_rate === null ? 'Bad-fix rate unavailable' : `${data.kpis.bad_fix_rate}% bad-fix rate`,
+      icon: IconCheckCircle,
+      tone: 'green',
     },
-  ];
-
-  const distribution = [
-    ['Auto tier', data.resolution_distribution.auto, 'bg-emerald-50/60 border-emerald-100 text-emerald-950'],
-    ['Review tier', data.resolution_distribution.review, 'bg-amber-50/60 border-amber-100 text-amber-950'],
-    ['Policy blocked', data.resolution_distribution.blocked, 'bg-rose-50/60 border-rose-100 text-rose-950'],
-    ['Self-corrected', data.resolution_distribution.self_corrected, 'bg-purple-50/60 border-purple-100 text-purple-950'],
   ] as const;
 
+  const distribution = [
+    ['Auto tier', data.resolution_distribution.auto, 'bg-violet-600'],
+    ['Review tier', data.resolution_distribution.review, 'bg-amber-500'],
+    ['Policy blocked', data.resolution_distribution.blocked, 'bg-rose-500'],
+    ['Self-corrected', data.resolution_distribution.self_corrected, 'bg-emerald-600'],
+  ] as const;
+  const largestPlanCount = Math.max(1, ...distribution.map(([, count]) => count));
+
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
-            <IconBarChart className="w-5 h-5 text-slate-700" />
-            <span>Remediation &amp; Governance Metrics</span>
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Calculated from {data.window.run_count} persisted runs. No sample or fallback values are included.
-          </p>
-        </div>
-        <button onClick={() => void loadMetrics()} disabled={loading} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 shadow-2xs hover:bg-slate-50 disabled:opacity-60 cursor-pointer">
-          <IconRefresh className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-sky-600' : 'text-slate-400'}`} />
-          Recalculate
-        </button>
-      </div>
+    <div className="dashboard-page">
+      {header}
 
-      {error && <p role="alert" className="text-xs text-rose-800">{error}</p>}
+      {error && <p role="alert" className="dashboard-notice" data-tone="red">{error}</p>}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="stat-grid">
         {kpis.map((kpi) => (
-          <div key={kpi.label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-2">
-            <p className="text-[11px] uppercase font-bold text-slate-500 tracking-wider">{kpi.label}</p>
-            <p className={`text-2xl font-extrabold tracking-tight ${kpi.color}`}>{kpi.value}</p>
-            <p className="text-[11px] text-slate-400 font-medium">{kpi.detail}</p>
-          </div>
+          <StatCard key={kpi.label} {...kpi} />
         ))}
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4">
-          <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-            <IconCheckCircle className="w-4 h-4 text-emerald-600" />
-            <span>Plan Distribution</span>
-          </h3>
-          <div className="space-y-2.5 text-xs">
-            {distribution.map(([label, value, classes]) => (
-              <div key={label} className={`flex items-center justify-between p-2.5 rounded-lg border ${classes}`}>
-                <span className="font-medium">{label}</span>
-                <span className="font-bold">{value} plans</span>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="dashboard-panel panel-body space-y-4">
+          <h2 className="panel-title">Plan distribution</h2>
+          <div className="space-y-3.5 text-sm">
+            {distribution.map(([label, value, color]) => (
+              <div key={label}>
+                <div className="flex justify-between gap-3 mb-1.5">
+                  <span>{label}</span>
+                  <strong className="tabular-nums">{value}</strong>
+                </div>
+                <div aria-hidden="true" className="bar-track"><div className={`bar-fill ${color}`} style={{ width: `${value / largestPlanCount * 100}%` }} /></div>
               </div>
             ))}
           </div>
-        </div>
+        </section>
 
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4">
-          <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-            <IconShield className="w-4 h-4 text-sky-600" />
-            <span>Ecosystem Breakdown</span>
-          </h3>
+        <section className="dashboard-panel panel-body space-y-4">
+          <h2 className="panel-title">Ecosystem breakdown</h2>
           {data.ecosystems.length === 0 ? (
             <p className="text-xs text-slate-500">No ecosystem evidence has been recorded.</p>
           ) : (
-            <div className="space-y-3.5 text-xs">
+            <div className="space-y-3.5 text-sm">
               {data.ecosystems.map((ecosystem) => (
                 <div key={ecosystem.name}>
-                  <div className="flex justify-between font-medium text-slate-700 mb-1">
-                    <span className="capitalize">{ecosystem.name}</span>
-                    <span className="font-bold text-slate-900">{ecosystem.percentage}% · {ecosystem.plans} plans</span>
+                  <div className="flex justify-between flex-wrap gap-x-3 mb-1.5">
+                    <span>{ECOSYSTEM_LABELS[ecosystem.name.toLowerCase()] ?? ecosystem.name}</span>
+                    <span className="font-semibold tabular-nums">{ecosystem.percentage}% <span className="panel-caption">· {ecosystem.plans} plans</span></span>
                   </div>
-                  <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
-                    <div className="bg-sky-600 h-1.5 rounded-full" style={{ width: `${Math.min(ecosystem.percentage, 100)}%` }} />
+                  <div aria-hidden="true" className="bar-track">
+                    <div className="bar-fill" style={{ width: `${Math.min(ecosystem.percentage, 100)}%` }} />
                   </div>
                 </div>
               ))}
             </div>
           )}
-        </div>
+        </section>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="dashboard-panel panel-body">
           <p className="text-[11px] uppercase font-bold text-slate-500">Policy violations</p>
           <p className={`text-xl font-bold mt-1 ${data.kpis.policy_violations === 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{data.kpis.policy_violations}</p>
           <p className="text-[11px] text-slate-400 mt-1">Blocked plans that reached patch execution</p>
         </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="dashboard-panel panel-body">
           <p className="text-[11px] uppercase font-bold text-slate-500">Cost per finding</p>
           <p className="text-xl font-bold text-slate-900 mt-1">{data.kpis.cost_per_finding_usd === null ? 'Not recorded' : `$${data.kpis.cost_per_finding_usd}`}</p>
           <p className="text-[11px] text-slate-400 mt-1">Shown only when run evidence contains LLM cost</p>
         </div>
-        <div className={`rounded-xl border p-4 ${data.evaluation ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}`}>
-          <p className="text-[11px] uppercase font-bold text-slate-600">F35 evaluation harness</p>
+        <div className="dashboard-panel panel-body">
+          <p className="text-[11px] uppercase font-bold text-slate-600">Evaluation suite</p>
           <p className="text-sm font-bold text-slate-900 mt-1">
             {data.evaluation
               ? `${data.evaluation.passed_scenarios ?? 0}/${data.evaluation.total_scenarios ?? 0} scenarios passed (${data.evaluation.pass_rate ?? 0}%)`
@@ -191,10 +179,10 @@ export const Metrics: React.FC = () => {
       </div>
 
       {data.evaluation?.metrics && (
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4">
+        <div className="dashboard-panel panel-body space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">F35 Evaluation Suite Metrics</h3>
+              <h2 className="panel-title">Evaluation results</h2>
               <p className="text-[11px] text-slate-500">
                 Generated {data.evaluation.generated_at ? new Date(data.evaluation.generated_at).toLocaleString() : 'recently'} from {data.evaluation.total_scenarios ?? 0} scenarios.
               </p>
@@ -249,11 +237,12 @@ export const Metrics: React.FC = () => {
         </div>
       )}
 
-      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-3">
-        <h3 className="text-sm font-bold text-slate-900">Recent run traces</h3>
+      <div className="dashboard-panel panel-body space-y-3">
+        <h2 className="panel-title">Recent run traces</h2>
+        {!data.recent_runs.length && <p className="panel-caption">No recent runs recorded.</p>}
         <div className="divide-y divide-slate-100">
           {data.recent_runs.slice(0, 5).map((run) => (
-            <div key={run.run_id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+            <div key={run.run_id} className="py-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
               <div>
                 <span className="font-mono font-semibold text-slate-800">{run.run_id}</span>
                 <span className="ml-2 text-slate-500">{run.terminal_status.replaceAll('_', ' ')}</span>
