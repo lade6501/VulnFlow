@@ -19,10 +19,15 @@ from pydantic import BaseModel, ValidationError
 
 # Ensure project root is in sys.path
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-if str(_REPO_ROOT / "vulnflow") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "vulnflow"))
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from api.routes.approvals import list_pending_approvals, submit_approval
+from api.routes.approvals import (
+    execute_email_action,
+    list_pending_approvals,
+    render_email_action_confirmation_html,
+    submit_approval,
+)
 from api.routes.graph import get_graph_data
 from api.routes.runs import RunQueueFull, enqueue_run, get_run, get_run_report, list_runs
 from api.security import (
@@ -151,6 +156,15 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, response)
                 return
 
+            # 5b. Signed email-action confirmation page
+            if path == "/api/approvals/email-action":
+                token = params.get("token", [""])[0]
+                status_code, html_body = render_email_action_confirmation_html(token)
+                self._send_bytes(
+                    status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                )
+                return
+
             # 6. Graph data
             if path == "/api/graph":
                 pkg = params.get("package", ["npm:lodash"])[0]
@@ -204,7 +218,36 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(202, res)
                 return
 
-            # 3. Approve plan
+            # 3. Signed email-action submission (protected by HMAC token, not Bearer API token)
+            if path == "/api/approvals/email-action":
+                ctype = self.headers.get("Content-Type", "").lower()
+                if "application/json" in ctype:
+                    body = json.loads(raw_body.decode("utf-8") or "{}")
+                    token = str(body.get("token", ""))
+                    decision = body.get("decision")
+                    selected = body.get("plan_ids") or body.get("selected_plan_ids")
+                    reason = body.get("reason")
+                else:
+                    form = parse_qs(raw_body.decode("utf-8", errors="replace"))
+                    token = form.get("token", [""])[0]
+                    decision = form.get("decision", [None])[0]
+                    selected = form.get("plan_id") or None
+                    reason = form.get("reason", [None])[0]
+                status_code, data, html_body = execute_email_action(
+                    token=token,
+                    decision=decision,
+                    selected_plan_ids=list(selected) if selected else None,
+                    reason=reason,
+                )
+                if "application/json" in self.headers.get("Accept", "").lower() or "application/json" in ctype:
+                    self._send_json(status_code, data)
+                else:
+                    self._send_bytes(
+                        status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                    )
+                return
+
+            # 4. Approve plan
             if path.startswith("/api/approvals/"):
                 if not mutation_authorized(
                     {key.lower(): value for key, value in self.headers.items()}
@@ -295,7 +338,7 @@ def run_builtin_server(
     """Start the multi-threaded HTTP server."""
     if dist_dir is None:
         repo_root = Path(__file__).resolve().parent.parent.parent.parent
-        dist_dir = repo_root / "vulnflow" / "ui" / "dist"
+        dist_dir = repo_root / "ui" / "dist"
 
     VulnFlowBuiltinHandler.dist_dir = dist_dir
 

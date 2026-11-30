@@ -667,3 +667,126 @@ def test_approve_node_separates_previously_approved_from_auto_approved(
     assert "<strong>Previously Approved (1):</strong> secret:credentials" in html_body
     assert "<strong>Auto-Approved" not in html_body
     assert "Auto-Approved: 0 | Previously Approved: 1" in text_body
+
+
+def test_builtin_server_email_action_http_endpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in fallback HTTP server must serve email-action GET/POST instead of SPA fallback."""
+    import io
+    from vulnflow.api.builtin_server import VulnFlowBuiltinHandler
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>SPA_FALLBACK</body></html>", encoding="utf-8")
+
+    monkeypatch.setenv("VULNFLOW_ALLOWED_REPO_ROOTS", str(tmp_path))
+    monkeypatch.setenv("VULNFLOW_APPROVAL_SIGNING_SECRET", "builtin-test-secret")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+
+    gate = ApprovalGate(persistence_file=repo_dir / ".vulnflow" / "approvals.json")
+    token = create_email_action_token(
+        plan_ids=["PLAN-builtin-1"],
+        action="approve",
+        run_id="RUN-builtin-1",
+        repo_path=str(repo_dir),
+        reviewer="lead@acme.com",
+        reviewer_group="security",
+        secret="builtin-test-secret",
+    )
+
+    class _FakeSocket:
+        def __init__(self, raw_request: bytes) -> None:
+            self._rfile = io.BytesIO(raw_request)
+            self._wfile = io.BytesIO()
+
+        def makefile(self, mode: str, *_args: Any, **_kwargs: Any) -> io.BytesIO:
+            return self._rfile if "r" in mode else self._wfile
+
+        def sendall(self, data: bytes) -> None:
+            self._wfile.write(data)
+
+    def _invoke(raw_request: bytes) -> tuple[int, str]:
+        sock = _FakeSocket(raw_request)
+        VulnFlowBuiltinHandler.dist_dir = dist_dir
+        VulnFlowBuiltinHandler(sock, ("127.0.0.1", 0), None)  # type: ignore[arg-type]
+        raw_resp = sock._wfile.getvalue().decode("utf-8", errors="replace")
+        head, _, body = raw_resp.partition("\r\n\r\n")
+        status_line = head.splitlines()[0]
+        status_code = int(status_line.split(" ", 2)[1])
+        return status_code, body
+
+    with patch("api.routes.approvals.global_approval_gate", gate):
+        req_get = (
+            f"GET /api/approvals/email-action?token={urllib.parse.quote(token, safe='')} HTTP/1.1\r\n"
+            "Host: localhost:8000\r\n\r\n"
+        ).encode("utf-8")
+        get_status, get_body = _invoke(req_get)
+        assert get_status == 200
+        assert "SPA_FALLBACK" not in get_body
+        assert "Confirm Approve (1)" in get_body
+        assert gate.is_approved("PLAN-builtin-1", repo_path=str(repo_dir)) is False
+
+        form_body = urllib.parse.urlencode(
+            {"token": token, "decision": "approve", "reason": "Built-in server LGTM"}
+        ).encode("utf-8")
+        req_post = (
+            b"POST /api/approvals/email-action HTTP/1.1\r\n"
+            b"Host: localhost:8000\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            + f"Content-Length: {len(form_body)}\r\n\r\n".encode("utf-8")
+            + form_body
+        )
+        post_status, post_body = _invoke(req_post)
+        assert post_status == 200
+        assert "Approved 1 Plan(s)" in post_body
+        assert gate.is_approved("PLAN-builtin-1", repo_path=str(repo_dir)) is True
+
+
+def test_email_action_reports_unconfigured_workflow_dispatch_honestly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never claim GitHub Actions triggered when GITHUB_TOKEN is missing or dispatch fails."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VULNFLOW_APPROVAL_SIGNING_SECRET", "unconfigured-hmac-secret")
+    monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_WORKFLOW", "vulnflow.yml")
+    monkeypatch.delenv("GITHUB_PERSONAL_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+
+    gate = ApprovalGate(persistence_file=tmp_path / ".vulnflow" / "approvals.json")
+    token = create_email_action_token(
+        plan_ids=["PLAN-unconf-1"],
+        action="approve",
+        run_id="RUN-unconf-1",
+        repo_path="acme/payments-api",
+        git_ref="main",
+        reviewer="lead@acme.com",
+        reviewer_group="security",
+        secret="unconfigured-hmac-secret",
+    )
+
+    with (
+        patch("api.routes.approvals.global_approval_gate", gate),
+        patch("api.routes.approvals.github_mcp_bridge.token", None),
+    ):
+        post_status, post_data, post_html = execute_email_action(
+            token=token,
+            decision="approve",
+            reason="Test missing token",
+        )
+
+    assert post_status == 200
+    assert post_data["resume_mode"] == "github_workflow_dispatch_unconfigured"
+    assert post_data["terminal_status"] == "approved_awaiting_ci"
+    assert post_data["workflow_dispatch"]["reason"] == "missing_github_token"
+    assert "GitHub Actions resume workflow triggered" not in post_html
+    assert "did <strong>not</strong> start" in post_html
+    assert "missing_github_token" in post_html
