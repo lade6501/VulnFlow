@@ -5,6 +5,7 @@ Constructs and compiles the LangGraph state machine workflow for VulnFlow.
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from typing import Any, Callable, Dict, Optional
@@ -399,12 +400,23 @@ def build_graph() -> Any:
         workflow.add_node("rootcause", rootcause_node)
         workflow.add_node("policy", policy_node)
         workflow.add_node("plan", plan_node)
+        workflow.add_node("reconcile", reconcile_node)
         workflow.add_node("approve", approve_node)
         workflow.add_node("fix", fix_node)
         workflow.add_node("test", test_node)
         workflow.add_node("pr", pr_node)
         workflow.add_node("verify", verify_node)
         workflow.add_node("exception", exception_node)
+
+        def _prepare_retry_node(st: VulnFlowState) -> VulnFlowState:
+            st.retry_count += 1
+            return st
+
+        def _lg_route_after_test(st: VulnFlowState) -> str:
+            # Evaluate on a shallow copy so LangGraph state updates happen cleanly in _prepare_retry_node.
+            return route_after_test(copy.copy(st))
+
+        workflow.add_node("retry", _prepare_retry_node)
 
         def route_entry(st: VulnFlowState) -> str:
             if st.terminal_status in ("pending_approval", "running") and st.plans:
@@ -427,7 +439,12 @@ def build_graph() -> Any:
         workflow.add_conditional_edges(
             "plan",
             route_after_plan,
-            {"approve": "approve", "verify": "verify"},
+            {"reconcile": "reconcile", "approve": "approve", "verify": "verify"},
+        )
+        workflow.add_conditional_edges(
+            "reconcile",
+            route_after_reconcile,
+            {"approve": "approve", "verify": "verify", "end": END},
         )
         workflow.add_conditional_edges(
             "approve",
@@ -437,9 +454,10 @@ def build_graph() -> Any:
         workflow.add_edge("fix", "test")
         workflow.add_conditional_edges(
             "test",
-            route_after_test,
-            {"verify": "verify", "fix": "fix", "exception": "exception"},
+            _lg_route_after_test,
+            {"verify": "verify", "fix": "retry", "exception": "exception"},
         )
+        workflow.add_edge("retry", "fix")
         workflow.add_conditional_edges(
             "verify",
             route_after_verify,

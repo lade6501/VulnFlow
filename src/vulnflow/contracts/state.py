@@ -5,12 +5,24 @@ Defines state models passed between LangGraph orchestration nodes.
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from vulnflow.contracts.finding import Finding
 from vulnflow.contracts.remediation_plan import RemediationPlan
+
+
+def _default_max_retries() -> int:
+    """Resolve workflow fix/test retry budget from VULNFLOW_MAX_RETRIES (default 2)."""
+    raw = os.getenv("VULNFLOW_MAX_RETRIES")
+    if raw is None or not raw.strip():
+        return 2
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return 2
 
 
 @dataclass
@@ -53,7 +65,7 @@ class VulnFlowState:
     # Observability & audit trail
     audit_events: List[Dict[str, Any]] = field(default_factory=list)
     retry_count: int = 0
-    max_retries: int = 2
+    max_retries: int = field(default_factory=_default_max_retries)
 
     # Exit status & reporting
     reconcile_outcome: Optional[str] = None

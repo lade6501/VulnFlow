@@ -106,7 +106,11 @@ class FixerAgent:
                     continue
                 path = path.relative_to("/workspace")
             target_file = repo_root / path
-            if target_file.resolve() != target_file or not target_file.is_file():
+            if (
+                not target_file.resolve().is_relative_to(repo_root)
+                or target_file.is_symlink()
+                or not target_file.is_file()
+            ):
                 continue
             rel_path = path.as_posix()
 
@@ -288,6 +292,15 @@ class FixerAgent:
                 f"{plan.rationale}\n\n"
                 f"🛑 Self-Correction Exhausted: Automated test suite failed on version {plan.target_version} "
                 f"after {max_retries} attempt(s): {first_err}. Escalated to human review."
+            )
+            return plan
+
+        # Secret rotation plans do not have registry package versions; preserve tier during retries.
+        if getattr(plan.action, "value", str(plan.action)) == "rotate":
+            plan.rationale = (
+                f"{plan.rationale}\n\n"
+                f"🔄 Self-Correction Retry #{retry_count + 1}: Re-attempting secret remediation "
+                f"verification after test failure ({first_err})."
             )
             return plan
 

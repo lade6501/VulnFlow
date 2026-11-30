@@ -128,7 +128,8 @@ class GitServer:
         repo_path = Path(repo_dir)
         if (repo_path / ".git").exists():
             try:
-                cmd = ["git", "-c", "core.hooksPath=/dev/null", "checkout", "-B" if replace_existing else "-b", branch_name]
+                already_exists = replace_existing or self.git_has_branch(branch_name, repo_dir)
+                cmd = ["git", "-c", "core.hooksPath=/dev/null", "checkout", "-B" if already_exists else "-b", branch_name]
                 if base_branch:
                     cmd.append(base_branch)
                 result = subprocess.run(
@@ -188,14 +189,14 @@ class GitServer:
         if (repo_path / ".git").exists():
             try:
                 res = subprocess.run(
-                    ["git", "branch", "--list", branch_name],
+                    ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
                     cwd=str(repo_path),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     check=False,
                 )
-                return bool(res.stdout.strip())
+                return res.returncode == 0
             except Exception:
                 pass
         return False
