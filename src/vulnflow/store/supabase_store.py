@@ -255,6 +255,20 @@ class SupabaseStore:
             return explicit_repository_identity(repo_path, self.config.repository_key)
         return repository_identity(repo_path, self.config.repository_key)
 
+    def _org_slug(
+        self, repo_path: str | None = None, *, allow_explicit: bool = False
+    ) -> str:
+        """Use explicit org slug, or infer owner when local server targets owner/repo."""
+        configured = (self.config.organization_slug or "default").strip().lower()
+        if configured != "default" or not allow_explicit:
+            return configured
+        repo_key = self._repo_key(repo_path, allow_explicit=True)
+        if "/" in repo_key and not repo_key.startswith("/"):
+            owner = repo_key.split("/", 1)[0].strip()
+            if owner:
+                return owner
+        return configured
+
     def claim_approval(
         self,
         state: VulnFlowState,
@@ -303,7 +317,7 @@ class SupabaseStore:
         result = self._rpc(
             "vulnflow_record_applied_pr",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=True),
                 "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
                 "p_plan_id": plan_id,
                 "p_pr_number": pr_number,
@@ -344,7 +358,7 @@ class SupabaseStore:
         result = self._rpc(
             "vulnflow_list_syncable_approvals",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=bool(repo_path)),
                 "p_repository_key": (
                     self._repo_key(repo_path, allow_explicit=True) if repo_path else None
                 ),
@@ -365,7 +379,7 @@ class SupabaseStore:
         self._rpc(
             "vulnflow_update_plan_lifecycle",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=True),
                 "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
                 "p_plan_id": plan_id,
                 "p_lifecycle_status": lifecycle_status,
@@ -377,7 +391,7 @@ class SupabaseStore:
         result = self._rpc(
             "vulnflow_get_plan_approval",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=True),
                 "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
                 "p_plan_id": plan_id,
             },
@@ -398,7 +412,7 @@ class SupabaseStore:
         result = self._rpc(
             "vulnflow_record_approval_decision",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=True),
                 "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
                 "p_plan_id": plan_id,
                 "p_approved": approved,
@@ -416,7 +430,7 @@ class SupabaseStore:
     def list_pending(self, repo_path: str | None = None) -> list[dict[str, Any]]:
         """List pending approvals for an organization, optionally scoped to a repository."""
         query = {
-            "organization_slug": f"eq.{self.config.organization_slug}",
+            "organization_slug": f"eq.{self._org_slug(repo_path, allow_explicit=bool(repo_path))}",
             "order": "created_at.desc",
         }
         if repo_path:
@@ -451,7 +465,7 @@ class SupabaseStore:
         result = self._rpc(
             "vulnflow_load_checkpoint",
             {
-                "p_organization_slug": self.config.organization_slug,
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=True),
                 "p_repository_key": self._repo_key(repo_path, allow_explicit=True),
                 "p_run_id": run_id,
             },

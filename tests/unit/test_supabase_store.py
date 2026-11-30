@@ -160,3 +160,52 @@ def test_enrichment_cache_uses_bulk_rpcs(monkeypatch: Any) -> None:
     assert cached["ENRICH-1"]["enrichment"]["plan_id"] == "PLAN-1"
     assert calls[0][1]["p_cache_keys"] == ["ENRICH-1"]
     assert calls[1][0] == "vulnflow_save_enrichment_cache"
+
+
+def test_default_org_infers_owner_from_remote_repo_slug(monkeypatch: Any) -> None:
+    store = SupabaseStore(
+        SupabaseConfig(
+            url="https://example.supabase.co",
+            key="sb_secret_test",
+            organization_slug="default",
+            repository_key=None,
+        )
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_rpc(function_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        captured["function_name"] = function_name
+        captured["payload"] = payload
+        return {"status": "approved"}
+
+    monkeypatch.setattr(store, "_rpc", fake_rpc)
+    store.record_decision(
+        plan_id="PLAN-1",
+        approved=True,
+        reviewer="lead@acme.com",
+        reviewer_group="security",
+        reason="LGTM",
+        repo_path="Vishal-Lade/test-vulnflow-repo",
+    )
+    assert captured["function_name"] == "vulnflow_record_approval_decision"
+    assert captured["payload"]["p_organization_slug"] == "vishal-lade"
+    assert captured["payload"]["p_repository_key"] == "vishal-lade/test-vulnflow-repo"
+
+    explicit_store = SupabaseStore(
+        SupabaseConfig(
+            url="https://example.supabase.co",
+            key="sb_secret_test",
+            organization_slug="custom-org",
+            repository_key=None,
+        )
+    )
+    monkeypatch.setattr(explicit_store, "_rpc", fake_rpc)
+    explicit_store.record_decision(
+        plan_id="PLAN-1",
+        approved=True,
+        reviewer="lead@acme.com",
+        reviewer_group="security",
+        reason="LGTM",
+        repo_path="Vishal-Lade/test-vulnflow-repo",
+    )
+    assert captured["payload"]["p_organization_slug"] == "custom-org"

@@ -325,12 +325,25 @@ def submit_batch_approval(
                     ref=ref,
                     inputs=dispatch_inputs,
                 )
-                resume_mode = "github_workflow_dispatch"
-                terminal_status = (
-                    "ci_resume_dispatched"
-                    if workflow_dispatch.get("status") == "dispatched"
-                    else "approved_awaiting_ci"
-                )
+                dispatch_status = str(workflow_dispatch.get("status") or "")
+                if dispatch_status == "dispatched":
+                    resume_mode = "github_workflow_dispatch"
+                    terminal_status = "ci_resume_dispatched"
+                else:
+                    logger.warning(
+                        "GitHub Actions workflow_dispatch did not start (%s/%s workflow=%s ref=%s): %s",
+                        owner,
+                        repo_name,
+                        workflow_id,
+                        ref,
+                        workflow_dispatch,
+                    )
+                    resume_mode = (
+                        "github_workflow_dispatch_unconfigured"
+                        if dispatch_status == "unconfigured"
+                        else "github_workflow_dispatch_failed"
+                    )
+                    terminal_status = "approved_awaiting_ci"
             else:
                 resume_mode = "deferred_to_ci"
                 terminal_status = "approved_awaiting_ci"
@@ -555,6 +568,20 @@ def execute_email_action(
         status_line = (
             "<p style='font-size:13px;color:#0f172a;'>GitHub Actions resume workflow triggered "
             f"(<code>{html.escape(str(batch_res.get('terminal_status')))}</code>).</p>"
+        )
+    elif resume_mode in ("github_workflow_dispatch_unconfigured", "github_workflow_dispatch_failed"):
+        dispatch_info = batch_res.get("workflow_dispatch") or {}
+        detail = (
+            dispatch_info.get("reason")
+            or dispatch_info.get("error")
+            or batch_res.get("terminal_status")
+            or "unknown"
+        )
+        status_line = (
+            "<p style='font-size:13px;color:#b45309;'>Approval recorded, but GitHub Actions "
+            "resume workflow did <strong>not</strong> start "
+            f"(<code>{html.escape(str(detail))}</code>). Check <code>GITHUB_TOKEN</code> and "
+            "<code>VULNFLOW_GITHUB_RESUME_WORKFLOW</code> on the server.</p>"
         )
     elif resume_mode == "deferred_to_ci":
         status_line = (
