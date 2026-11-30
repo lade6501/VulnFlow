@@ -356,6 +356,10 @@ the local repository path from the server. The webhook endpoint requires
 using the platform path separator. Use `VULNFLOW_CORS_ORIGINS` for a comma-separated browser origin
 allowlist. See [ADR 0002](docs/adr/0002-remediation-evidence.md) for queue and identity limits.
 
+For CI approvals, configure the dashboard with the same Supabase project and
+`VULNFLOW_ORG_SLUG` that the scan workflow uses. The dashboard shows the
+organization it checked and flags when the Supabase queue is unavailable.
+
 VulnFlow includes a modern React + TypeScript dashboard to visualize runs, approval queues, and dependency graphs:
 
 Use Node 22.13 or newer on the Node 22 release line for local dashboard builds.

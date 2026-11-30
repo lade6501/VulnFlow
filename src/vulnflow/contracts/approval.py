@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -57,6 +58,9 @@ class PendingApprovalResponse(ApprovalApiModel):
 
 class PendingApprovalListResponse(ApprovalApiModel):
     plans: list[PendingApprovalResponse] = Field(default_factory=list)
+    supabase_status: Literal["checked", "unavailable", "not_configured"] = "not_configured"
+    organization_slug: str | None = None
+    recorded_pending_runs: int = Field(default=0, ge=0)
 
 
 class ApprovalDecisionResponse(ApprovalApiModel):

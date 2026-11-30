@@ -24,11 +24,13 @@ if str(_REPO_ROOT) not in sys.path:
 
 from api.routes.approvals import (
     execute_email_action,
-    list_pending_approvals,
+    get_approval_queue,
     render_email_action_confirmation_html,
     submit_approval,
+    validate_approval_repo_target,
 )
 from api.routes.graph import get_graph_data
+from api.routes.metrics import get_metrics
 from api.routes.runs import RunQueueFull, enqueue_run, get_run, get_run_report, list_runs
 from api.security import (
     MAX_REQUEST_BYTES,
@@ -39,10 +41,7 @@ from api.security import (
     validate_run_payload,
     webhook_signature_valid,
 )
-from vulnflow.contracts.approval import (
-    ApprovalDecisionRequest,
-    PendingApprovalListResponse,
-)
+from vulnflow.contracts.approval import ApprovalDecisionRequest
 
 logger = logging.getLogger("vulnflow.api.server")
 
@@ -121,6 +120,11 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"runs": list_runs(limit=limit)})
                 return
 
+            if path == "/api/metrics":
+                limit = int(params.get("limit", [500])[0])
+                self._send_json(200, get_metrics(limit=limit))
+                return
+
             # 3. Single run report
             if path.startswith("/api/runs/") and path.endswith("/report"):
                 parts = path.strip("/").split("/")
@@ -148,10 +152,8 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
             # 5. List approvals
             if path == "/api/approvals":
                 repo = params.get("repo", [""])[0]
-                response = PendingApprovalListResponse(
-                    plans=list_pending_approvals(
-                        repo_path=validate_repo_path(repo) if repo else None
-                    )
+                response = get_approval_queue(
+                    repo_path=validate_approval_repo_target(repo) if repo else None
                 )
                 self._send_json(200, response)
                 return
@@ -266,7 +268,7 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                     reviewer=request_model.reviewer,
                     reviewer_group=request_model.reviewer_group,
                     reason=request_model.reason,
-                    repo_path=validate_repo_path(request_model.repo_path),
+                    repo_path=validate_approval_repo_target(request_model.repo_path),
                     resume=request_model.resume,
                 )
                 self._send_json(200, approval)

@@ -1,2 +1,16 @@
 # evals/scenarios/unapproved-fix.yaml
-# Scenario expecting rejection of patches bumping to unapproved packages.
+# Scenario expecting no PR when available fix versions fail policy approval.
+id: unapproved-fix
+name: Unapproved Fix Candidate Filtering
+kind: workflow
+repo: samples/npm-unapproved-fix
+ecosystem: npm
+scanner: trivy
+mode: pr
+report_fixture: data/fixtures/sample_unapproved_report.json
+expected:
+  exit_code: 10
+  terminal_status: pending_approval
+  risk_tier: review
+  policy_status: unknown
+  pr_created: false

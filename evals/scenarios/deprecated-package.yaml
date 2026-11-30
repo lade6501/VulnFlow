@@ -1,2 +1,17 @@
 # evals/scenarios/deprecated-package.yaml
-# Scenario expecting migration guidance away from deprecated packages.
+# Scenario expecting replacement proposal and review gate for deprecated packages.
+id: deprecated-package
+name: Deprecated Package Replacement Proposal
+kind: workflow
+repo: samples/npm-deprecated-package
+ecosystem: npm
+scanner: trivy
+mode: pr
+report_fixture: data/fixtures/sample_deprecated_report.json
+expected:
+  exit_code: 10
+  terminal_status: pending_approval
+  risk_tier: review
+  policy_status: deprecated
+  target_package: date-fns
+  pr_created: false

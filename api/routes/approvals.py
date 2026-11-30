@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,6 +17,7 @@ from api.security import ApiSecurityError, validate_repo_path
 from vulnflow.contracts.approval import (
     ApprovalDecisionResponse,
     ApprovalStatus,
+    PendingApprovalListResponse,
     PendingApprovalResponse,
 )
 from vulnflow.core.approval_tokens import (
@@ -30,104 +32,305 @@ from vulnflow.orchestrator.approval import global_approval_gate, load_run_state
 from vulnflow.orchestrator.graph import run_workflow
 from vulnflow.reporting.markdown import write_markdown_report
 from vulnflow.store.run_store import default_run_store
+from vulnflow.store.supabase_store import SupabaseStore, SupabaseStoreError
 
 logger = logging.getLogger("vulnflow.api.approvals")
 
 
-def list_pending_approvals(
-    repo_path: str | None = None,
+def _created_at_iso(value: Any) -> str | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        timestamp = float(value) / 1000 if value > 10_000_000_000 else float(value)
+        return datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
+    return value if isinstance(value, str) and value else None
+
+
+def _same_repo(left: str, right: str) -> bool:
+    if is_remote_repo_slug(left) or is_remote_repo_slug(right):
+        return left.strip() == right.strip()
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _finding_map(state_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Index findings from complete snapshots and legacy root-cause-only checkpoints."""
+    findings: dict[str, dict[str, Any]] = {}
+    sources: list[Any] = list(state_data.get("findings") or [])
+    for group in state_data.get("root_cause_groups") or []:
+        if isinstance(group, dict):
+            sources.extend(group.get("findings") or [])
+    for finding in sources:
+        if isinstance(finding, dict) and finding.get("id"):
+            findings[str(finding["id"])] = finding
+    return findings
+
+
+def _pending_from_saved_runs(
+    runs: list[dict[str, Any]],
 ) -> list[PendingApprovalResponse]:
-    """Return all remediation plans currently awaiting human review."""
+    """Recover active queue items from the same persisted evidence used by the Runs UI."""
     pending: list[PendingApprovalResponse] = []
-    seen_ids = set()
+    observed: set[tuple[str, str]] = set()
 
-    # 1. Durable Supabase requests (when configured)
-    for record in global_approval_gate.list_pending_records(repo_path=repo_path):
-        plan_id = record.get("plan_id")
-        if not plan_id or plan_id in seen_ids:
+    # Runs are newest-first. Once a repo/plan occurrence is observed, an older pending
+    # run for the same deterministic plan ID must not resurrect a completed item.
+    for run in runs:
+        snapshot = run.get("evidence_snapshot")
+        if not isinstance(snapshot, dict):
             continue
-        seen_ids.add(plan_id)
-        pending.append(
-            PendingApprovalResponse(
-                id=str(plan_id),
-                approval_request_id=record.get("approval_request_id"),
-                repo=record.get("repository_key") or repo_path or "workspace",
-                target_package=record.get("target_package")
-                or record.get("root_cause_id")
-                or "unknown",
-                current_version=record.get("current_version") or "unknown",
-                proposed_version=record.get("target_version") or "N/A",
-                action=str(record.get("action", "BUMP")).upper(),
-                risk_tier=str(record.get("risk_tier", "REVIEW")).upper(),
-                reason=record.get("policy_reason") or "Requires human security review.",
-                rationale=record.get("rationale") or "",
-                diff=record.get("diff")
-                or "--- manifest\n+++ manifest\n+ Proposed secure update",
-                required_groups=record.get("required_groups") or [],
-                satisfied_groups=record.get("satisfied_groups") or [],
-                created_at=record.get("created_at"),
-            )
-        )
+        repo = str(snapshot.get("repo_path") or run.get("repo_path") or "workspace")
+        try:
+            repo = validate_repo_path(repo)
+        except ApiSecurityError:
+            continue
+        plans = snapshot.get("plans") or []
+        pending_plans = snapshot.get("pending_approval_plans") or []
+        pending_ids = {
+            str(plan.get("id"))
+            for plan in pending_plans
+            if isinstance(plan, dict) and plan.get("id")
+        }
+        all_plans = [plan for plan in plans if isinstance(plan, dict)]
+        by_id = {str(plan.get("id")): plan for plan in all_plans if plan.get("id")}
+        for plan in pending_plans:
+            if isinstance(plan, dict) and plan.get("id"):
+                by_id.setdefault(str(plan["id"]), plan)
 
-    # 2. In-memory pending plans from the local fallback
-    for plan_id, plan in list(global_approval_gate._pending_plans.items()):
-        if not global_approval_gate.is_approved(
-            plan_id, repo_path=repo_path
-        ) and not global_approval_gate.is_rejected(plan_id, repo_path=repo_path):
-            seen_ids.add(plan_id)
-            diff_snippet = ""
-            if plan.evidence and isinstance(plan.evidence[0], dict):
-                diff_snippet = plan.evidence[0].get("diff", "")
+        findings = _finding_map(snapshot)
+        patches = {
+            str(patch.get("plan_id")): patch
+            for patch in snapshot.get("patches") or []
+            if isinstance(patch, dict) and patch.get("plan_id")
+        }
+
+        for plan_id, plan in by_id.items():
+            key = (repo, plan_id)
+            if key in observed:
+                continue
+            observed.add(key)
+            if run.get("terminal_status") != "pending_approval" or plan_id not in pending_ids:
+                continue
+
+            linked_findings = [
+                findings[str(finding_id)]
+                for finding_id in plan.get("finding_ids") or []
+                if str(finding_id) in findings
+            ]
+            current_version = next(
+                (str(finding.get("version")) for finding in linked_findings if finding.get("version")),
+                "unknown",
+            )
+            policy = plan.get("policy_result") or {}
+            reason = policy.get("reason") if isinstance(policy, dict) else None
+            evidence = plan.get("evidence") or []
+            evidence_diff = next(
+                (
+                    str(item.get("diff"))
+                    for item in evidence
+                    if isinstance(item, dict) and item.get("diff")
+                ),
+                "",
+            )
+            patch_diff = str((patches.get(plan_id) or {}).get("diff") or "")
             pending.append(
                 PendingApprovalResponse(
-                    id=plan.id,
-                    repo=repo_path or "workspace",
-                    target_package=plan.target_package or plan.root_cause_id,
-                    current_version="unknown",
-                    proposed_version=plan.target_version or "N/A",
-                    action=plan.action.value.upper()
-                    if hasattr(plan.action, "value")
-                    else str(plan.action).upper(),
-                    risk_tier=plan.risk_tier.value.upper()
-                    if hasattr(plan.risk_tier, "value")
-                    else str(plan.risk_tier).upper(),
-                    reason=(plan.policy_result.reason if plan.policy_result else None)
-                    or "Requires human security review.",
-                    rationale=plan.rationale,
-                    diff=diff_snippet
-                    or "--- manifest\n+++ manifest\n+ Proposed secure update",
+                    id=plan_id,
+                    repo=repo,
+                    target_package=plan.get("target_package")
+                    or plan.get("root_cause_id")
+                    or "unknown",
+                    current_version=current_version,
+                    proposed_version=plan.get("target_version") or "N/A",
+                    action=str(plan.get("action") or "unknown").upper(),
+                    risk_tier=str(plan.get("risk_tier") or "review").upper(),
+                    reason=reason or "Requires human security review.",
+                    rationale=str(plan.get("rationale") or ""),
+                    diff=patch_diff or evidence_diff,
+                    required_groups=["security"],
+                    created_at=_created_at_iso(run.get("created_at")),
                 )
             )
+    return pending
 
-    # 3. Check pending state files on disk in .vulnflow directories
-    search_dirs = [
-        Path(".vulnflow"),
-        Path("../fake-vuln-repo/.vulnflow"),
-        Path("fake-vuln-repo/.vulnflow"),
-    ]
+
+def _is_pending_locally(plan_id: str, repo_path: str) -> bool:
+    """Check the disk ledger without querying or altering the shared approval cache."""
+    ledger_path = Path(repo_path) / ".vulnflow" / "approvals.json"
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        request_id = ledger.get("plan_links", {}).get(plan_id)
+        request = ledger.get("requests", {}).get(request_id)
+        if request is not None:
+            expires_at = request.get("expires_at")
+            return request.get("status") == "pending" and (
+                not expires_at or datetime.fromisoformat(expires_at).timestamp() > datetime.now(UTC).timestamp()
+            )
+        decisions = ledger.get("decisions", {})
+        return plan_id not in decisions and not any(
+            decisions.get(key, {}).get("approved", False) for key in ("all", "*")
+        )
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.warning("Could not interpret a local approval ledger")
+        return False
+
+
+def _index_run_plan_context(
+    runs: list[dict[str, Any]],
+) -> dict[str, dict[str, str]]:
+    """Index current_version and diff by plan_id from persisted run snapshots."""
+    context: dict[str, dict[str, str]] = {}
+    for run in runs:
+        snapshot = run.get("evidence_snapshot")
+        if not isinstance(snapshot, dict):
+            continue
+        findings = _finding_map(snapshot)
+        patches = {
+            str(patch.get("plan_id")): patch
+            for patch in snapshot.get("patches") or []
+            if isinstance(patch, dict) and patch.get("plan_id")
+        }
+        for plan in snapshot.get("plans") or []:
+            if not isinstance(plan, dict) or not plan.get("id"):
+                continue
+            pid = str(plan["id"])
+            if pid in context:
+                continue
+            linked = [
+                findings[str(fid)]
+                for fid in plan.get("finding_ids") or []
+                if str(fid) in findings
+            ]
+            current_version = next(
+                (str(f.get("version")) for f in linked if f.get("version")),
+                "",
+            )
+            evidence_diff = next(
+                (
+                    str(item.get("diff"))
+                    for item in plan.get("evidence") or []
+                    if isinstance(item, dict) and item.get("diff")
+                ),
+                "",
+            )
+            patch_diff = str((patches.get(pid) or {}).get("diff") or "")
+            context[pid] = {
+                "current_version": current_version,
+                "diff": patch_diff or evidence_diff,
+            }
+    return context
+
+
+def get_approval_queue(
+    repo_path: str | None = None,
+) -> PendingApprovalListResponse:
+    """List pending plans from Supabase when configured, or local fallback when offline."""
+    pending: list[PendingApprovalResponse] = []
+    seen_ids: set[tuple[str, str]] = set()
+    queue = PendingApprovalListResponse()
+    records: list[dict[str, Any]] = []
+
+    store = SupabaseStore.from_env()
+    if store:
+        queue.organization_slug = store.config.organization_slug
+        try:
+            records = store.list_pending(repo_path)
+            queue.supabase_status = "checked"
+        except SupabaseStoreError:
+            logger.warning("Could not read the configured Supabase approval queue")
+            queue.supabase_status = "unavailable"
+
+        runs = default_run_store.list_runs(limit=5000)
+        if repo_path:
+            runs = [
+                run for run in runs
+                if isinstance(run.get("repo_path"), str) and _same_repo(run["repo_path"], repo_path)
+            ]
+        queue.recorded_pending_runs = sum(
+            1 for run in runs if run.get("terminal_status") == "pending_approval"
+        )
+        plan_context = _index_run_plan_context(runs)
+
+        for record in records:
+            plan_id = record.get("plan_id")
+            repo = record.get("repository_key") or repo_path or "workspace"
+            key = (repo, str(plan_id))
+            if not plan_id or key in seen_ids:
+                continue
+            seen_ids.add(key)
+            extra = plan_context.get(str(plan_id), {})
+            pending.append(
+                PendingApprovalResponse(
+                    id=str(plan_id),
+                    approval_request_id=record.get("approval_request_id"),
+                    repo=repo,
+                    target_package=record.get("target_package")
+                    or record.get("root_cause_id")
+                    or "unknown",
+                    current_version=record.get("current_version")
+                    or extra.get("current_version")
+                    or "unknown",
+                    proposed_version=record.get("target_version") or "N/A",
+                    action=str(record.get("action", "BUMP")).upper(),
+                    risk_tier=str(record.get("risk_tier", "REVIEW")).upper(),
+                    reason=record.get("policy_reason") or "Requires human security review.",
+                    rationale=record.get("rationale") or "",
+                    diff=record.get("diff") or extra.get("diff") or "",
+                    required_groups=record.get("required_groups") or [],
+                    satisfied_groups=record.get("satisfied_groups") or [],
+                    created_at=record.get("created_at"),
+                )
+            )
+        queue.plans = pending
+        return queue
+
+    # Offline / test fallback when Supabase is not configured
+    runs = default_run_store.list_runs(limit=5000)
     if repo_path:
-        search_dirs.insert(0, Path(repo_path) / ".vulnflow")
+        runs = [
+            run for run in runs
+            if isinstance(run.get("repo_path"), str) and _same_repo(run["repo_path"], repo_path)
+        ]
+    pending_runs = [run for run in runs if run.get("terminal_status") == "pending_approval"]
+    queue.recorded_pending_runs = len(pending_runs)
+    for item in _pending_from_saved_runs(runs):
+        key = (item.repo, item.id)
+        if key in seen_ids or not _is_pending_locally(item.id, item.repo):
+            continue
+        seen_ids.add(key)
+        pending.append(item)
 
-    for s_dir in search_dirs:
+    # 3. Include older checkpoints that predate complete run snapshots.
+    search_dirs = [Path(repo_path or ".").resolve() / ".vulnflow"]
+    for run in pending_runs:
+        raw_repo = run.get("repo_path")
+        if isinstance(raw_repo, str):
+            try:
+                search_dirs.append(Path(validate_repo_path(raw_repo)) / ".vulnflow")
+            except ApiSecurityError:
+                continue
+
+    for s_dir in dict.fromkeys(search_dirs):
         p_state_f = s_dir / "pending_state.json"
         if p_state_f.exists():
             try:
                 with open(p_state_f, "r", encoding="utf-8") as fp:
                     st_data = json.load(fp)
-                target_repo = st_data.get("repo_path", str(s_dir.parent))
+                target_repo = validate_repo_path(st_data.get("repo_path", str(s_dir.parent)))
+                if repo_path and not _same_repo(target_repo, repo_path):
+                    continue
+                state_findings = _finding_map(st_data)
                 for p_dict in st_data.get("pending_approval_plans", []):
                     p_id = p_dict.get("id")
+                    key = (target_repo, p_id)
                     if (
                         p_id
-                        and p_id not in seen_ids
-                        and not global_approval_gate.is_approved(
-                            p_id, repo_path=target_repo
-                        )
-                        and not global_approval_gate.is_rejected(
-                            p_id, repo_path=target_repo
-                        )
+                        and key not in seen_ids
+                        and _is_pending_locally(p_id, target_repo)
                     ):
-                        seen_ids.add(p_id)
+                        seen_ids.add(key)
                         diff_snippet = ""
                         ev_list = p_dict.get("evidence", [])
                         if ev_list and isinstance(ev_list[0], dict):
@@ -137,6 +340,15 @@ def list_pending_approvals(
                             if p_dict.get("policy_result")
                             else None
                         )
+                        installed_version = next(
+                            (
+                                str(state_findings[str(finding_id)].get("version"))
+                                for finding_id in p_dict.get("finding_ids", [])
+                                if str(finding_id) in state_findings
+                                and state_findings[str(finding_id)].get("version")
+                            ),
+                            "unknown",
+                        )
                         pending.append(
                             PendingApprovalResponse(
                                 id=p_id,
@@ -145,24 +357,133 @@ def list_pending_approvals(
                                 or p_dict.get("root_cause_id")
                                 or "unknown",
                                 current_version=p_dict.get("installed_version")
-                                or "hardcoded",
+                                or installed_version,
                                 proposed_version=p_dict.get("target_version")
-                                or "env-var",
-                                action=str(p_dict.get("action", "ROTATE")).upper(),
+                                or "N/A",
+                                action=str(p_dict.get("action", "UNKNOWN")).upper(),
                                 risk_tier=str(
                                     p_dict.get("risk_tier", "REVIEW")
                                 ).upper(),
                                 reason=policy_reason
-                                or "Plaintext secret or credential requiring security rotation.",
+                                or "Requires human security review.",
                                 rationale=p_dict.get("rationale") or "",
-                                diff=diff_snippet
-                                or "--- file\n+++ file\n- Hardcoded plaintext credential\n+ Migrated to environment variable",
+                                diff=diff_snippet,
                             )
                         )
-            except (OSError, json.JSONDecodeError, TypeError, AttributeError) as exc:
+            except (OSError, ApiSecurityError, json.JSONDecodeError, TypeError, AttributeError) as exc:
                 logger.debug("Could not read pending state file %s: %s", p_state_f, exc)
 
-    return pending
+    queue.plans = pending
+    return queue
+
+
+def list_pending_approvals(repo_path: str | None = None) -> list[PendingApprovalResponse]:
+    return get_approval_queue(repo_path).plans
+
+
+def _resume_after_approval(
+    *,
+    effective_repo: str,
+    plan_ids: List[str],
+    run_id: Optional[str] = None,
+    git_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resume execution locally or dispatch GitHub Actions workflow after approval."""
+    target_run_id = run_id
+    if not target_run_id and plan_ids:
+        target_run_id = global_approval_gate.get_resolution(plan_ids[0]).get("run_id")
+
+    if is_remote_repo_slug(effective_repo):
+        workflow_id = (
+            os.getenv("VULNFLOW_GITHUB_RESUME_WORKFLOW", "").strip()
+            or os.getenv("VULNFLOW_RESUME_WORKFLOW", "").strip()
+        )
+        ref = (
+            (git_ref or "").strip()
+            or os.getenv("VULNFLOW_GITHUB_RESUME_REF", "main").strip()
+            or "main"
+        )
+        include_inputs = os.getenv(
+            "VULNFLOW_GITHUB_RESUME_INCLUDE_INPUTS", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        dispatch_inputs = (
+            {"run_id": target_run_id or "", "plan_ids": ",".join(plan_ids)}
+            if include_inputs
+            else None
+        )
+        if workflow_id and "/" in effective_repo:
+            owner, repo_name = effective_repo.split("/", 1)
+            workflow_dispatch = github_mcp_bridge.trigger_workflow_dispatch(
+                owner=owner,
+                repo=repo_name,
+                workflow_id=workflow_id,
+                ref=ref,
+                inputs=dispatch_inputs,
+            )
+            dispatch_status = str(workflow_dispatch.get("status") or "")
+            if dispatch_status == "dispatched":
+                return {
+                    "run_id": target_run_id,
+                    "terminal_status": "ci_resume_dispatched",
+                    "prs_opened": 0,
+                    "resume_mode": "github_workflow_dispatch",
+                    "workflow_dispatch": workflow_dispatch,
+                }
+            logger.warning(
+                "GitHub Actions workflow_dispatch did not start (%s/%s workflow=%s ref=%s): %s",
+                owner,
+                repo_name,
+                workflow_id,
+                ref,
+                workflow_dispatch,
+            )
+            return {
+                "run_id": target_run_id,
+                "terminal_status": "approved_awaiting_ci",
+                "prs_opened": 0,
+                "resume_mode": (
+                    "github_workflow_dispatch_unconfigured"
+                    if dispatch_status == "unconfigured"
+                    else "github_workflow_dispatch_failed"
+                ),
+                "workflow_dispatch": workflow_dispatch,
+            }
+        return {
+            "run_id": target_run_id,
+            "terminal_status": "approved_awaiting_ci",
+            "prs_opened": 0,
+            "resume_mode": "deferred_to_ci",
+            "workflow_dispatch": None,
+        }
+
+    saved_state = load_run_state(repo_path=effective_repo, run_id=target_run_id)
+    if not saved_state:
+        return {
+            "run_id": target_run_id,
+            "terminal_status": None,
+            "prs_opened": None,
+            "resume_mode": None,
+            "workflow_dispatch": None,
+        }
+
+    resumed_state = run_workflow(saved_state)
+    default_run_store.save_run(resumed_state)
+    if SupabaseStore.from_env() is None:
+        try:
+            reports_dir = Path(".vulnflow/reports")
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            write_markdown_report(
+                resumed_state, reports_dir / f"report_{resumed_state.run_id}.md"
+            )
+        except Exception as exc:  # noqa: BLE001 - reporting must not undo a recorded decision
+            logger.warning("Could not write updated report on resumption: %s", exc)
+    return {
+        "run_id": resumed_state.run_id,
+        "terminal_status": resumed_state.terminal_status,
+        "prs_opened": len(resumed_state.pull_requests),
+        "resume_mode": "local",
+        "workflow_dispatch": None,
+    }
 
 
 def submit_approval(
@@ -175,12 +496,7 @@ def submit_approval(
     resume: bool = True,
 ) -> ApprovalDecisionResponse:
     """Record an approval or rejection decision and optionally resume workflow."""
-    effective_repo = repo_path
-    if effective_repo in (".", "workspace"):
-        for cand in (Path("../fake-vuln-repo"), Path("fake-vuln-repo")):
-            if (cand / ".vulnflow" / "pending_state.json").exists():
-                effective_repo = str(cand)
-                break
+    effective_repo = _resolve_effective_repo(repo_path)
 
     aggregate_approved = global_approval_gate.record_decision(
         plan_id=plan_id,
@@ -201,24 +517,13 @@ def submit_approval(
     prs_opened: int | None = None
 
     if aggregate_approved and resume:
-        resolution = global_approval_gate.get_resolution(plan_id)
-        saved_state = load_run_state(
-            repo_path=effective_repo, run_id=resolution.get("run_id")
+        resumed = _resume_after_approval(
+            effective_repo=effective_repo,
+            plan_ids=[plan_id],
         )
-        if saved_state:
-            resumed_state = run_workflow(saved_state)
-            default_run_store.save_run(resumed_state)
-            try:
-                reports_dir = Path(".vulnflow/reports")
-                reports_dir.mkdir(parents=True, exist_ok=True)
-                write_markdown_report(
-                    resumed_state, reports_dir / f"report_{resumed_state.run_id}.md"
-                )
-            except Exception as exc:  # noqa: BLE001 - reporting must not undo a recorded decision
-                logger.warning("Could not write updated report on resumption: %s", exc)
-            run_id = resumed_state.run_id
-            terminal_status = resumed_state.terminal_status
-            prs_opened = len(resumed_state.pull_requests)
+        run_id = resumed["run_id"]
+        terminal_status = resumed["terminal_status"]
+        prs_opened = resumed["prs_opened"]
 
     return ApprovalDecisionResponse(
         plan_id=plan_id,
@@ -237,7 +542,7 @@ def _resolve_effective_repo(repo_path: str) -> str:
     if is_remote_repo_slug(repo_path):
         return repo_path.strip()
     effective_repo = repo_path
-    if effective_repo in (".", "workspace"):
+    if SupabaseStore.from_env() is None and effective_repo in (".", "workspace"):
         for cand in (Path("../fake-vuln-repo"), Path("fake-vuln-repo")):
             if (cand / ".vulnflow" / "pending_state.json").exists():
                 return str(cand)
@@ -249,6 +554,12 @@ def _validate_email_repo_target(raw_repo: str) -> tuple[str, bool]:
     if is_remote_repo_slug(raw_repo):
         return raw_repo.strip(), True
     return validate_repo_path(raw_repo), False
+
+
+def validate_approval_repo_target(raw_repo: str) -> str:
+    """Validate an approval target repository (local workspace path or owner/repo slug)."""
+    target, _ = _validate_email_repo_target(raw_repo)
+    return target
 
 
 def submit_batch_approval(
@@ -265,7 +576,6 @@ def submit_batch_approval(
 ) -> Dict[str, Any]:
     """Record decisions for a batch of plans and resume locally or via GitHub Actions."""
     effective_repo = _resolve_effective_repo(repo_path)
-    remote_slug = is_remote_repo_slug(effective_repo)
     results: List[Dict[str, Any]] = []
     any_aggregate_approved = False
 
@@ -294,76 +604,17 @@ def submit_batch_approval(
     workflow_dispatch: Optional[Dict[str, Any]] = None
 
     if any_aggregate_approved and resume:
-        target_run_id = run_id
-        if not target_run_id and plan_ids:
-            target_run_id = global_approval_gate.get_resolution(plan_ids[0]).get("run_id")
-
-        if remote_slug:
-            workflow_id = (
-                os.getenv("VULNFLOW_GITHUB_RESUME_WORKFLOW", "").strip()
-                or os.getenv("VULNFLOW_RESUME_WORKFLOW", "").strip()
-            )
-            ref = (
-                (git_ref or "").strip()
-                or os.getenv("VULNFLOW_GITHUB_RESUME_REF", "main").strip()
-                or "main"
-            )
-            include_inputs = os.getenv(
-                "VULNFLOW_GITHUB_RESUME_INCLUDE_INPUTS", ""
-            ).strip().lower() in {"1", "true", "yes", "on"}
-            dispatch_inputs = (
-                {"run_id": target_run_id or "", "plan_ids": ",".join(plan_ids)}
-                if include_inputs
-                else None
-            )
-            if workflow_id and "/" in effective_repo:
-                owner, repo_name = effective_repo.split("/", 1)
-                workflow_dispatch = github_mcp_bridge.trigger_workflow_dispatch(
-                    owner=owner,
-                    repo=repo_name,
-                    workflow_id=workflow_id,
-                    ref=ref,
-                    inputs=dispatch_inputs,
-                )
-                dispatch_status = str(workflow_dispatch.get("status") or "")
-                if dispatch_status == "dispatched":
-                    resume_mode = "github_workflow_dispatch"
-                    terminal_status = "ci_resume_dispatched"
-                else:
-                    logger.warning(
-                        "GitHub Actions workflow_dispatch did not start (%s/%s workflow=%s ref=%s): %s",
-                        owner,
-                        repo_name,
-                        workflow_id,
-                        ref,
-                        workflow_dispatch,
-                    )
-                    resume_mode = (
-                        "github_workflow_dispatch_unconfigured"
-                        if dispatch_status == "unconfigured"
-                        else "github_workflow_dispatch_failed"
-                    )
-                    terminal_status = "approved_awaiting_ci"
-            else:
-                resume_mode = "deferred_to_ci"
-                terminal_status = "approved_awaiting_ci"
-        else:
-            saved_state = load_run_state(repo_path=effective_repo, run_id=target_run_id)
-            if saved_state:
-                resumed_state = run_workflow(saved_state)
-                default_run_store.save_run(resumed_state)
-                try:
-                    reports_dir = Path(".vulnflow/reports")
-                    reports_dir.mkdir(parents=True, exist_ok=True)
-                    write_markdown_report(
-                        resumed_state, reports_dir / f"report_{resumed_state.run_id}.md"
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Could not write updated report on batch resumption: %s", exc)
-                resumed_run_id = resumed_state.run_id
-                terminal_status = resumed_state.terminal_status
-                prs_opened = len(resumed_state.pull_requests)
-                resume_mode = "local"
+        resumed = _resume_after_approval(
+            effective_repo=effective_repo,
+            plan_ids=plan_ids,
+            run_id=run_id,
+            git_ref=git_ref,
+        )
+        resumed_run_id = resumed["run_id"] or resumed_run_id
+        terminal_status = resumed["terminal_status"]
+        prs_opened = resumed["prs_opened"] or 0
+        resume_mode = resumed["resume_mode"]
+        workflow_dispatch = resumed["workflow_dispatch"]
 
     return {
         "decisions": results,

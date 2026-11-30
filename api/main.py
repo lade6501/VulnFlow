@@ -22,11 +22,13 @@ for _p in (str(_SRC_DIR), str(_REPO_ROOT)):
 
 from api.routes.approvals import (
     execute_email_action,
-    list_pending_approvals,
+    get_approval_queue,
     render_email_action_confirmation_html,
     submit_approval,
+    validate_approval_repo_target,
 )
 from api.routes.graph import get_graph_data
+from api.routes.metrics import get_metrics
 from api.routes.runs import (
     RunQueueFull,
     enqueue_run,
@@ -87,6 +89,10 @@ try:
     def api_list_runs(limit: int = 50) -> dict[str, Any]:
         return {"runs": list_runs(limit=limit)}
 
+    @app.get("/api/metrics")
+    def api_metrics(limit: int = 500) -> dict[str, Any]:
+        return get_metrics(limit=limit)
+
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str) -> dict[str, Any]:
         run = get_run(run_id)
@@ -140,12 +146,10 @@ try:
     @app.get("/api/approvals", response_model=PendingApprovalListResponse)
     def api_list_approvals(repo: str = "") -> PendingApprovalListResponse:
         try:
-            repo_path = validate_repo_path(repo) if repo else None
+            repo_path = validate_approval_repo_target(repo) if repo else None
         except ApiSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return PendingApprovalListResponse(
-            plans=list_pending_approvals(repo_path=repo_path)
-        )
+        return get_approval_queue(repo_path=repo_path)
 
     @app.get("/api/approvals/email-action")
     def api_email_action_form(token: str = "") -> Any:
@@ -198,7 +202,7 @@ try:
         if not mutation_authorized(request.headers):
             raise HTTPException(status_code=401, detail="Valid API bearer token required")
         try:
-            repo_path = validate_repo_path(body.repo_path)
+            repo_path = validate_approval_repo_target(body.repo_path)
         except ApiSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return submit_approval(
@@ -285,6 +289,9 @@ except ImportError:
                 elif path == "/api/runs" and method == "GET":
                     limit = int(params.get("limit", [50])[0])
                     await self._send_json(send, 200, {"runs": list_runs(limit=limit)})
+                elif path == "/api/metrics" and method == "GET":
+                    limit = int(params.get("limit", [500])[0])
+                    await self._send_json(send, 200, get_metrics(limit=limit))
                 elif (
                     path.startswith("/api/runs/")
                     and path.endswith("/report")
@@ -333,10 +340,8 @@ except ImportError:
                     await self._send_json(send, 202, result)
                 elif path == "/api/approvals" and method == "GET":
                     repo_arg = params.get("repo", [""])[0]
-                    approvals = PendingApprovalListResponse(
-                        plans=list_pending_approvals(
-                            repo_path=validate_repo_path(repo_arg) if repo_arg else None
-                        )
+                    approvals = get_approval_queue(
+                        repo_path=validate_approval_repo_target(repo_arg) if repo_arg else None
                     )
                     await self._send_json(send, 200, approvals)
                 elif path == "/api/approvals/email-action" and method == "GET":
@@ -390,7 +395,7 @@ except ImportError:
                         reviewer=request_model.reviewer,
                         reviewer_group=request_model.reviewer_group,
                         reason=request_model.reason,
-                        repo_path=validate_repo_path(request_model.repo_path),
+                        repo_path=validate_approval_repo_target(request_model.repo_path),
                         resume=request_model.resume,
                     )
                     await self._send_json(send, 200, decision)

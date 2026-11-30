@@ -12,6 +12,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -20,6 +21,7 @@ from urllib.request import Request, urlopen
 
 from vulnflow.contracts.remediation_plan import RemediationPlan
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.core.redaction import redact_structure
 
 logger = logging.getLogger("vulnflow.store.supabase")
 
@@ -438,11 +440,257 @@ class SupabaseStore:
                 f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
             )
         result = self._request("GET", "vulnflow_pending_approvals", query=query)
-        return (
-            [item for item in result if isinstance(item, dict)]
-            if isinstance(result, list)
-            else []
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise SupabaseStoreError("Invalid pending approval list returned by Supabase")
+        return result
+
+    @staticmethod
+    def _parse_iso_ms(value: Any) -> float:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value) * 1000.0 if value < 10_000_000_000 else float(value)
+        if not isinstance(value, str) or not value.strip():
+            return 0.0
+        text = value.strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp() * 1000.0
+
+    @staticmethod
+    def _infer_exit_code(status: str) -> int | None:
+        normalized = (status or "").strip().lower()
+        if normalized in {"queued", "running"}:
+            return None
+        if normalized == "pending_approval":
+            return 10
+        if normalized == "blocked":
+            return 20
+        if normalized == "failed_verification":
+            return 30
+        if normalized in {"error", "failed"}:
+            return 1
+        return 0
+
+    @classmethod
+    def _normalize_run_row(cls, row: dict[str, Any]) -> dict[str, Any] | None:
+        run_id = str(row.get("external_run_id") or "").strip()
+        if not run_id:
+            return None
+
+        repo_rel = row.get("vulnflow_repositories")
+        repo_key = ""
+        if isinstance(repo_rel, dict):
+            repo_key = str(repo_rel.get("repository_key") or "").strip()
+
+        cp_raw = row.get("vulnflow_workflow_checkpoints")
+        checkpoint: dict[str, Any] = {}
+        if isinstance(cp_raw, dict):
+            checkpoint = cp_raw
+        elif isinstance(cp_raw, list) and cp_raw and isinstance(cp_raw[0], dict):
+            checkpoint = cp_raw[0]
+
+        cp_state_raw = checkpoint.get("state")
+        cp_state: dict[str, Any] = cp_state_raw if isinstance(cp_state_raw, dict) else {}
+
+        occ_raw = row.get("vulnflow_plan_occurrences")
+        occurrences = [item for item in occ_raw if isinstance(item, dict)] if isinstance(occ_raw, list) else []
+
+        terminal_status = str(
+            cp_state.get("terminal_status")
+            or checkpoint.get("status")
+            or row.get("status")
+            or "unknown"
         )
+        raw_exit_code = cp_state.get("exit_code")
+        exit_code = (
+            None
+            if terminal_status in {"queued", "running"}
+            else (raw_exit_code if isinstance(raw_exit_code, int) else cls._infer_exit_code(terminal_status))
+        )
+
+        # Prefer durable repository_key (e.g. owner/repo) over ephemeral CI runner path
+        effective_repo = repo_key or str(cp_state.get("repo_path") or "workspace")
+
+        if cp_state:
+            sanitized_findings = []
+            for finding in cp_state.get("findings") or []:
+                if isinstance(finding, dict):
+                    item = dict(finding)
+                    item["raw_ref"] = ""
+                    item["metadata"] = {}
+                    sanitized_findings.append(item)
+            sanitized_deduped = []
+            for finding in cp_state.get("deduped_findings") or []:
+                if isinstance(finding, dict):
+                    item = dict(finding)
+                    item["raw_ref"] = ""
+                    item["metadata"] = {}
+                    sanitized_deduped.append(item)
+            plans = [p for p in (cp_state.get("plans") or []) if isinstance(p, dict)]
+            approved_plans = [p for p in (cp_state.get("approved_plans") or []) if isinstance(p, dict)]
+            rejected_plans = [p for p in (cp_state.get("rejected_plans") or []) if isinstance(p, dict)]
+            pending_plans = [p for p in (cp_state.get("pending_approval_plans") or []) if isinstance(p, dict)]
+            prs = [pr for pr in (cp_state.get("pull_requests") or []) if isinstance(pr, dict)]
+            evidence_snapshot: dict[str, Any] = {
+                **cp_state,
+                "run_id": run_id,
+                "repo_path": effective_repo,
+                "findings": sanitized_findings,
+                "deduped_findings": sanitized_deduped,
+                "plans": plans,
+                "approved_plans": approved_plans,
+                "rejected_plans": rejected_plans,
+                "pending_approval_plans": pending_plans,
+                "pull_requests": prs,
+                "exit_code": exit_code,
+                "terminal_status": terminal_status,
+            }
+            findings_count = len(sanitized_findings) or int(cp_state.get("findings_count") or 0)
+        else:
+            plans = [
+                dict(occ["plan_snapshot"])
+                for occ in occurrences
+                if isinstance(occ.get("plan_snapshot"), dict)
+            ]
+            for occ, plan in zip(occurrences, plans):
+                if occ.get("lifecycle_status"):
+                    plan.setdefault("lifecycle_status", occ["lifecycle_status"])
+                if occ.get("plan_key"):
+                    plan.setdefault("plan_key", occ["plan_key"])
+            pending_plans = list(plans) if terminal_status == "pending_approval" else []
+            approved_plans = []
+            rejected_plans = []
+            prs = []
+            findings_count = 0
+            evidence_snapshot = {
+                "run_id": run_id,
+                "repo_path": effective_repo,
+                "scanner": "trivy",
+                "mode": "pr",
+                "ecosystem": "npm",
+                "findings": [],
+                "deduped_findings": [],
+                "root_cause_groups": [],
+                "plans": plans,
+                "approved_plans": approved_plans,
+                "rejected_plans": rejected_plans,
+                "pending_approval_plans": pending_plans,
+                "patches": [],
+                "test_results": [],
+                "pull_requests": [],
+                "verification_results": [],
+                "audit_events": [],
+                "blocking_reason": (
+                    f"{len(pending_plans)} remediation plan(s) awaiting human review."
+                    if terminal_status == "pending_approval" and pending_plans
+                    else None
+                ),
+                "exit_code": exit_code,
+                "terminal_status": terminal_status,
+            }
+
+        occ_by_plan_id = {
+            str(occ.get("external_plan_id")): occ
+            for occ in occurrences
+            if occ.get("external_plan_id")
+        }
+        plan_summaries = []
+        plan_lifecycles: dict[str, str] = {}
+        for plan in plans:
+            pid = str(plan.get("id") or "")
+            occ = occ_by_plan_id.get(pid) or {}
+            lifecycle = str(occ.get("lifecycle_status") or plan.get("lifecycle_status") or "proposed")
+            if pid:
+                plan_lifecycles[pid] = lifecycle
+            plan_summaries.append(
+                {
+                    "id": pid,
+                    "plan_key": occ.get("plan_key") or plan.get("plan_key"),
+                    "fingerprint": plan.get("fingerprint"),
+                    "target_package": plan.get("target_package"),
+                    "lifecycle_status": lifecycle,
+                    "reconcile_outcome": plan.get("reconcile_outcome"),
+                    "pr_number": plan.get("existing_pr_number"),
+                    "pr_url": plan.get("existing_pr_url"),
+                }
+            )
+
+        created_ms = cls._parse_iso_ms(row.get("created_at") or checkpoint.get("updated_at"))
+        return {
+            "run_id": run_id,
+            "terminal_status": terminal_status,
+            "reconcile_outcome": evidence_snapshot.get("reconcile_outcome"),
+            "reconcile_outcomes": evidence_snapshot.get("reconcile_outcomes") or {},
+            "plan_lifecycles": plan_lifecycles,
+            "plans": plan_summaries,
+            "exit_code": exit_code,
+            "repo_path": effective_repo,
+            "mode": evidence_snapshot.get("mode", "pr"),
+            "findings_count": findings_count,
+            "plans_count": len(plans),
+            "approved_count": len(approved_plans),
+            "pending_count": len(pending_plans),
+            "prs_count": len(prs),
+            "prs": prs,
+            "blocking_reason": evidence_snapshot.get("blocking_reason"),
+            "created_at": created_ms,
+            "evidence_snapshot": evidence_snapshot,
+        }
+
+    def list_runs(self, limit: int = 50, repo_path: str | None = None) -> list[dict[str, Any]]:
+        """List runs stored in Supabase for the configured organization."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        query: dict[str, str] = {
+            "select": (
+                "external_run_id,status,created_at,updated_at,"
+                "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+                "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
+                "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status,plan_snapshot)"
+            ),
+            "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
+            "order": "updated_at.desc,created_at.desc",
+            "limit": str(max(1, limit)),
+        }
+        if repo_path:
+            query["vulnflow_repositories.repository_key"] = (
+                f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
+            )
+        result = self._request("GET", "vulnflow_runs", query=query)
+        if not isinstance(result, list):
+            raise SupabaseStoreError("Invalid run list returned by Supabase")
+        runs: list[dict[str, Any]] = []
+        for row in result:
+            if not isinstance(row, dict):
+                continue
+            normalized = self._normalize_run_row(row)
+            if normalized is not None:
+                runs.append(normalized)
+        return runs
+
+    def get_run(self, run_id: str, repo_path: str | None = None) -> dict[str, Any] | None:
+        """Fetch a single run and its checkpoint snapshot from Supabase by external_run_id."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        query: dict[str, str] = {
+            "select": (
+                "external_run_id,status,created_at,updated_at,"
+                "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+                "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
+                "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status,plan_snapshot)"
+            ),
+            "external_run_id": f"eq.{run_id}",
+            "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
+            "order": "updated_at.desc",
+            "limit": "1",
+        }
+        result = self._request("GET", "vulnflow_runs", query=query)
+        if not isinstance(result, list):
+            raise SupabaseStoreError("Invalid run payload returned by Supabase")
+        if not result or not isinstance(result[0], dict):
+            return None
+        return self._normalize_run_row(result[0])
 
     def save_checkpoint(self, state: VulnFlowState) -> None:
         """Upsert the latest serialized checkpoint for one workflow run."""
@@ -454,7 +702,7 @@ class SupabaseStore:
                 "p_run_id": state.run_id,
                 "p_status": state.terminal_status,
                 "p_current_node": state.current_node,
-                "p_state": state.to_dict(),
+                "p_state": redact_structure(state.to_dict()),
             },
         )
 

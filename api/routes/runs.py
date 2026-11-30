@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.orchestrator.graph import run_workflow
 from vulnflow.store.run_store import default_run_store
+from vulnflow.store.supabase_store import SupabaseStore
 
 logger = logging.getLogger("vulnflow.api.runs")
 
@@ -53,39 +54,46 @@ def get_run(run_id: str) -> Optional[Dict[str, Any]]:
 
 
 def get_run_report(run_id: str) -> Optional[str]:
-    """Retrieve markdown report content for a given run ID from disk or fallback."""
+    """Retrieve markdown report content from Supabase checkpoint state or local fallback."""
     if not re.fullmatch(r"RUN-[a-zA-Z0-9-]+", run_id):
         return None
-    search_paths = [
-        Path(".vulnflow/reports") / f"report_{run_id}.md",
-        Path("reports") / f"report_{run_id}.md",
-        Path("../fake-vuln-repo/.vulnflow/reports") / f"report_{run_id}.md",
-        Path(".vulnflow") / f"report_{run_id}.md",
-    ]
-    for p in search_paths:
-        if p.exists():
-            try:
-                return p.read_text(encoding="utf-8")
-            except Exception:
-                pass
+
+    using_supabase = SupabaseStore.from_env() is not None
+    if not using_supabase:
+        search_paths = [
+            Path(".vulnflow/reports") / f"report_{run_id}.md",
+            Path("reports") / f"report_{run_id}.md",
+            Path("../fake-vuln-repo/.vulnflow/reports") / f"report_{run_id}.md",
+            Path(".vulnflow") / f"report_{run_id}.md",
+        ]
+        for p in search_paths:
+            if p.exists():
+                try:
+                    return p.read_text(encoding="utf-8")
+                except Exception:
+                    pass
 
     run_data = default_run_store.get_run(run_id)
     if run_data and run_data.get("terminal_status") not in {"queued", "running"}:
         try:
             from vulnflow.reporting.markdown import generate_markdown_report
 
-            st = VulnFlowState(
-                run_id=run_id,
-                repo_path=run_data.get("repo_path", "."),
-                mode=run_data.get("mode", "pr"),
-                terminal_status=run_data.get("terminal_status", "completed"),
-                exit_code=run_data.get("exit_code", 0),
-                pull_requests=run_data.get("prs", []),
-                blocking_reason=run_data.get("blocking_reason"),
-            )
+            snapshot = run_data.get("evidence_snapshot")
+            if isinstance(snapshot, dict) and snapshot:
+                st = VulnFlowState.from_dict(snapshot)
+            else:
+                st = VulnFlowState(
+                    run_id=run_id,
+                    repo_path=run_data.get("repo_path", "."),
+                    mode=run_data.get("mode", "pr"),
+                    terminal_status=run_data.get("terminal_status", "completed"),
+                    exit_code=run_data.get("exit_code", 0),
+                    pull_requests=run_data.get("prs", []),
+                    blocking_reason=run_data.get("blocking_reason"),
+                )
             return generate_markdown_report(st)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not render markdown report for %s: %s", run_id, exc)
 
     return None
 
