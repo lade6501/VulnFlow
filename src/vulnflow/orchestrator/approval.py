@@ -174,6 +174,8 @@ class ApprovalGate:
         return self._persistence_file
 
     def _load_persisted(self, repo_path: Optional[str] = None) -> None:
+        if self._supabase() is not None:
+            return
         target_f = self._resolve_persistence_file(repo_path)
         try:
             if target_f.exists():
@@ -193,6 +195,8 @@ class ApprovalGate:
             logger.debug("Could not load persisted approvals: %s", exc)
 
     def _save_persisted(self, repo_path: Optional[str] = None) -> None:
+        if self._supabase() is not None:
+            return
         target_f = self._resolve_persistence_file(repo_path)
         try:
             target_f.parent.mkdir(parents=True, exist_ok=True)
@@ -1098,6 +1102,10 @@ def save_run_state(state: VulnFlowState, repo_path: Optional[str] = None) -> Pat
             supabase_saved = True
         except Exception as exc:
             log_or_raise(store, "checkpoint save", exc)
+
+    if supabase_saved:
+        logger.info("Paused run state saved to Supabase checkpoint for %s", state.run_id)
+        return Path(f".vulnflow/state_{state.run_id}.json")
 
     try:
         base_dir = Path(repo_path) if repo_path else Path(".")

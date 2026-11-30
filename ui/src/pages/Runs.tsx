@@ -3,8 +3,8 @@ ui/src/pages/Runs.tsx
 Enterprise-grade dashboard displaying remediation runs, KPIs, verification gates, and generated PRs.
 */
 
-import { useEffect, useState, useMemo } from 'react';
-import { fetchRunReport, fetchRuns, type RunSummary } from '../api/client';
+import { useState, useMemo } from 'react';
+import { fetchRunReport, type RunSummary } from '../api/client';
 import { ReportModal } from '../components/ReportModal';
 import {
   IconShield,
@@ -18,42 +18,22 @@ import {
   IconRefresh,
 } from '../components/Icons';
 
-export const Runs: React.FC = () => {
-  const [runs, setRuns] = useState<RunSummary[]>([]);
+interface RunsProps {
+  data: RunSummary[] | null;
+  refreshing: boolean;
+  failed: boolean;
+  onRefresh: () => Promise<void>;
+}
+
+const EMPTY_RUNS: RunSummary[] = [];
+
+export const Runs: React.FC<RunsProps> = ({ data, refreshing, failed, onRefresh }) => {
+  const runs = data ?? EMPTY_RUNS;
+  const loading = !data && !failed;
   const [filter, setFilter] = useState<'all' | 'completed' | 'pending' | 'blocked'>('all');
-  const [loading, setLoading] = useState<boolean>(true);
-  const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [loadError, setLoadError] = useState(false);
   const [selectedRunReport, setSelectedRunReport] = useState<{ runId: string; markdown: string } | null>(null);
   const [reportLoading, setReportLoading] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const loadData = async (isManual = false) => {
-    try {
-      const data = await fetchRuns();
-      setRuns(data);
-      setLoadError(false);
-    } catch {
-      setLoadError(true);
-    } finally {
-      setLoading(false);
-      if (isManual) setRefreshing(false);
-    }
-  };
-
-  useEffect(() => {
-    const initialLoad = setTimeout(loadData, 0);
-    const interval = setInterval(() => loadData(false), 15000);
-    return () => {
-      clearTimeout(initialLoad);
-      clearInterval(interval);
-    };
-  }, []);
-
-  const refreshRuns = () => {
-    setRefreshing(true);
-    void loadData(true);
-  };
 
   const handleCopyRunId = (runId: string) => {
     navigator.clipboard.writeText(runId);
@@ -122,8 +102,10 @@ export const Runs: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
-      {loadError && (
-        <p role="alert" className="text-xs text-rose-800">Could not refresh runs. Check the API connection.</p>
+      {failed && (
+        <p role="alert" className="text-xs text-rose-800">
+          {data ? 'Could not refresh runs. The last loaded results may be stale.' : 'Could not load runs. Try refreshing the list.'}
+        </p>
       )}
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -137,8 +119,9 @@ export const Runs: React.FC = () => {
         </div>
 
         <button
-          onClick={refreshRuns}
-          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 shadow-2xs hover:bg-slate-50 transition-colors cursor-pointer"
+          onClick={() => void onRefresh()}
+          disabled={refreshing}
+          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 shadow-2xs hover:bg-slate-50 disabled:opacity-60 transition-colors cursor-pointer"
         >
           <IconRefresh className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-600' : 'text-slate-400'}`} />
           <span>Sync Runs</span>
@@ -244,7 +227,7 @@ export const Runs: React.FC = () => {
           <div className="inline-block animate-spin rounded-full h-7 w-7 border-2 border-slate-300 border-t-sky-600 mb-3" />
           <p className="text-xs font-medium text-slate-600">Loading telemetry from VulnFlow API...</p>
         </div>
-      ) : filteredRuns.length === 0 ? (
+      ) : !data ? null : filteredRuns.length === 0 ? (
         <div className="bg-white rounded-xl border border-slate-200 p-12 text-center text-slate-500 shadow-2xs">
           <IconShield className="w-8 h-8 text-slate-300 mx-auto mb-2" />
           <p className="text-sm font-semibold text-slate-700">No runs found</p>

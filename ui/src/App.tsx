@@ -3,7 +3,7 @@ ui/src/App.tsx
 Root application component rendering navigation sidebar, control-plane header, and active views.
 */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import Runs from './pages/Runs';
 import PlanApproval from './pages/PlanApproval';
 import GraphExplorer from './pages/GraphExplorer';
@@ -21,7 +21,8 @@ import {
   IconAlertTriangle,
   IconRefresh,
 } from './components/Icons';
-import { fetchPendingApprovals } from './api/client';
+import { fetchPendingApprovals, fetchRuns, type RunSummary } from './api/client';
+import { usePolling } from './hooks/usePolling';
 
 type TabType = 'runs' | 'approval' | 'graph' | 'exceptions' | 'expiry' | 'metrics';
 
@@ -45,52 +46,42 @@ function readTab(): TabType {
   return NAV_CONFIGS.find((item) => item.id === hash)?.id ?? 'runs';
 }
 
+function runPollInterval(runs: RunSummary[] | null): number {
+  return runs?.some((run) => run.terminal_status === 'queued' || run.terminal_status === 'running')
+    ? 15_000
+    : 60_000;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabType>(readTab);
-  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
-  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
-
-  const loadApprovalStatus = useCallback(async () => {
-    try {
-      const items = await fetchPendingApprovals();
-      setPendingApprovalsCount(Array.isArray(items) ? items.length : 0);
-    } catch {
-      setPendingApprovalsCount(0);
-    }
-  }, []);
+  const approvals = usePolling(fetchPendingApprovals, 30_000);
+  const runs = usePolling(fetchRuns, runPollInterval, activeTab === 'runs');
+  const pendingApprovalsCount = approvals.data?.plans.length ?? 0;
+  const approvalStatusUnavailable = approvals.failed || approvals.data?.supabase_status === 'unavailable';
 
   useEffect(() => {
     const onHashChange = () => setActiveTab(readTab());
     window.addEventListener('hashchange', onHashChange);
-    const initialLoad = setTimeout(loadApprovalStatus, 0);
-
-    // Poll every 12 seconds for fresh approval gate changes
-    const interval = setInterval(loadApprovalStatus, 12000);
-    return () => {
-      clearTimeout(initialLoad);
-      clearInterval(interval);
-      window.removeEventListener('hashchange', onHashChange);
-    };
-  }, [loadApprovalStatus]);
-
-  const handleManualRefresh = async () => {
-    setIsRefreshing(true);
-    await loadApprovalStatus();
-    setTimeout(() => setIsRefreshing(false), 600);
-  };
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const handleTabChange = (tab: TabType) => {
     setActiveTab(tab);
     window.history.pushState(null, '', `#/${tab}`);
-    loadApprovalStatus();
   };
 
   const renderActiveView = () => {
     switch (activeTab) {
-      case 'runs':
-        return <Runs />;
       case 'approval':
-        return <PlanApproval />;
+        return (
+          <PlanApproval
+            queue={approvals.data}
+            refreshing={approvals.refreshing}
+            failed={approvals.failed}
+            onRefresh={approvals.refresh}
+            onDecisionRecorded={approvals.refreshAfterChange}
+          />
+        );
       case 'graph':
         return <GraphExplorer />;
       case 'exceptions':
@@ -99,8 +90,9 @@ export function App() {
         return <Expiry />;
       case 'metrics':
         return <Metrics />;
+      case 'runs':
       default:
-        return <Runs />;
+        return <Runs data={runs.data} refreshing={runs.refreshing} failed={runs.failed} onRefresh={runs.refresh} />;
     }
   };
 
@@ -186,9 +178,12 @@ export function App() {
                 <IconAlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                 <span>
                   Approval Gate: <strong className="font-bold">{pendingApprovalsCount} Pending</strong>
+                  {approvalStatusUnavailable && ' (may be stale)'}
                 </span>
               </button>
-            ) : null}
+            ) : approvalStatusUnavailable && (
+              <span className="text-xs text-amber-800">Approval status unavailable</span>
+            )}
 
             <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50/70 border border-emerald-100 text-[11px] font-medium text-emerald-700">
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -196,11 +191,13 @@ export function App() {
             </div>
 
             <button
-              onClick={handleManualRefresh}
-              title="Refresh Control Plane Status"
+              onClick={() => void approvals.refresh()}
+              disabled={approvals.refreshing}
+              aria-label="Refresh approval status"
+              title="Refresh approval status"
               className="p-1.5 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer"
             >
-              <IconRefresh className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-sky-600' : ''}`} />
+              <IconRefresh className={`w-3.5 h-3.5 ${approvals.refreshing ? 'animate-spin text-sky-600' : ''}`} />
             </button>
           </div>
         </header>

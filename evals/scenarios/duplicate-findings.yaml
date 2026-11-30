@@ -1,2 +1,47 @@
 # evals/scenarios/duplicate-findings.yaml
 # Scenario expecting duplicate scanner findings to be consolidated.
+id: duplicate-findings
+name: Duplicate Findings Consolidation
+kind: workflow
+repo: samples/npm-duplicate-findings
+ecosystem: npm
+scanner: trivy
+mode: report
+override_manifest:
+  package.json:
+    name: sample-npm-duplicates
+    version: 1.0.0
+    dependencies:
+      lodash: 4.17.15
+    scripts:
+      test: "node -e \"process.exit(0)\""
+inline_report:
+  - package: npm:lodash
+    version: 4.17.15
+    cve:
+      - CVE-2020-8203
+    severity: HIGH
+    file_path: package.json
+    fix_versions:
+      - "4.17.21"
+  - package: npm:lodash
+    version: 4.17.15
+    cve:
+      - CVE-2020-8203
+    severity: CRITICAL
+    file_path: package.json
+    fix_versions:
+      - "4.17.21"
+  - package: npm:lodash
+    version: 4.17.15
+    cve:
+      - CVE-2021-23337
+    severity: HIGH
+    file_path: package.json
+    fix_versions:
+      - "4.17.21"
+expected:
+  exit_code: 0
+  terminal_status: completed
+  min_dedupe_ratio: 1.5
+  plans_count: 1

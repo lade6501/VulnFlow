@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.store.supabase_store import SupabaseStore, log_or_raise
 
 logger = logging.getLogger("vulnflow.store.run_store")
 
@@ -100,6 +101,14 @@ class RunStore:
         }
         self._memory_runs[state.run_id] = data
 
+        store = SupabaseStore.from_env()
+        if store is not None:
+            try:
+                store.save_checkpoint(state)
+            except Exception as exc:
+                log_or_raise(store, "run checkpoint save", exc)
+            return
+
         try:
             self.base_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -119,6 +128,16 @@ class RunStore:
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         """Retrieve a run by its ID."""
+        store = SupabaseStore.from_env()
+        if store is not None:
+            try:
+                remote = store.get_run(run_id)
+                if remote is not None:
+                    return remote
+            except Exception as exc:
+                log_or_raise(store, "run lookup", exc)
+            return self._memory_runs.get(run_id)
+
         if run_id in self._memory_runs:
             return self._memory_runs[run_id]
 
@@ -138,6 +157,24 @@ class RunStore:
 
     def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         """List all runs ordered by most recent."""
+        store = SupabaseStore.from_env()
+        if store is not None:
+            runs_by_id: dict[str, dict[str, Any]] = {}
+            try:
+                for item in store.list_runs(limit=limit):
+                    rid = str(item.get("run_id") or "")
+                    if rid:
+                        runs_by_id[rid] = item
+            except Exception as exc:
+                log_or_raise(store, "run list", exc)
+            for rid, mem in self._memory_runs.items():
+                if rid not in runs_by_id and mem.get("terminal_status") in {"queued", "running"}:
+                    runs_by_id[rid] = mem
+            sorted_runs = sorted(
+                runs_by_id.values(), key=lambda r: r.get("created_at", 0), reverse=True
+            )
+            return sorted_runs[:limit]
+
         runs: dict[str, dict[str, Any]] = dict(self._memory_runs)
 
         search_dirs = [self.base_dir, Path("../fake-vuln-repo/.vulnflow"), Path(".vulnflow")]

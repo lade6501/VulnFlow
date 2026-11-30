@@ -1,2 +1,11 @@
 # evals/scenarios/expiring-artifacts.yaml
-# Scenario expecting proactive alerts on expiring artifacts and waivers.
+# Scenario expecting expiring certificates and policy waivers to trigger renewal tickets.
+id: expiring-artifacts
+name: Expiring Artifacts Renewal Detection
+kind: expiry
+repo: samples/expiring-artifacts
+ecosystem: npm
+warning_days: 30
+expected:
+  min_expiring_count: 1
+  ticket_created: true

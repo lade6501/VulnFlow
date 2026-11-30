@@ -3,55 +3,35 @@ ui/src/pages/PlanApproval.tsx
 Page presenting proposed remediation plans for human review, verification diffs, and sign-off.
 */
 
-import { useEffect, useState } from 'react';
-import { fetchPendingApprovals, submitPlanApproval } from '../api/client';
+import { useState } from 'react';
+import { submitPlanApproval, type ApprovalQueue, type PendingApprovalItem } from '../api/client';
 import {
   IconScale,
   IconCheck,
   IconAlertTriangle,
   IconShieldCheck,
   IconCheckCircle,
+  IconRefresh,
 } from '../components/Icons';
 
-interface PendingPlan {
-  id: string;
-  repo: string;
-  targetPackage: string;
-  currentVersion: string;
-  proposedVersion: string;
-  action: string;
-  riskTier: string;
-  reason: string;
-  rationale: string;
-  diff: string;
-  requiredGroups?: string[];
-  satisfiedGroups?: string[];
+interface PlanApprovalProps {
+  queue: ApprovalQueue | null;
+  refreshing: boolean;
+  failed: boolean;
+  onRefresh: () => Promise<void>;
+  onDecisionRecorded: () => Promise<void>;
 }
 
-export const PlanApproval: React.FC = () => {
-  const [plans, setPlans] = useState<PendingPlan[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, failed, onRefresh, onDecisionRecorded }) => {
+  const { plans, supabase_status, organization_slug, recorded_pending_runs = 0 } = queue ?? { plans: [] };
+  const loading = !queue && !failed;
+  const unavailable = failed || supabase_status === 'unavailable';
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'danger' } | null>(null);
   const [selectedGroups, setSelectedGroups] = useState<Record<string, string>>({});
   const [apiToken, setApiToken] = useState('');
   const [repoOverride, setRepoOverride] = useState('');
 
-  const loadApprovals = () => {
-    fetchPendingApprovals().then((livePlans) => {
-      if (livePlans.length > 0) {
-        setPlans(livePlans);
-      } else {
-        setPlans([]);
-      }
-      setLoading(false);
-    });
-  };
-
-  useEffect(() => {
-    loadApprovals();
-  }, []);
-
-  const handleDecision = async (plan: PendingPlan, approved: boolean) => {
+  const handleDecision = async (plan: PendingApprovalItem, approved: boolean) => {
     const outstandingGroups = (plan.requiredGroups || ['security']).filter(
       (group) => !(plan.satisfiedGroups || []).includes(group),
     );
@@ -81,23 +61,39 @@ export const PlanApproval: React.FC = () => {
             : `Plan ${plan.id} rejected. Policy block enforced.`,
       type: result.ok ? 'success' : 'danger',
     });
-    if (result.ok && result.status !== 'pending') {
-      setPlans(plans.filter((p) => p.id !== plan.id));
-    }
-    setTimeout(loadApprovals, 1500);
+    if (result.ok) await onDecisionRecorded();
   };
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
-      <div>
-        <h2 className="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
-          <IconScale className="w-5 h-5 text-slate-700" />
-          <span>Human Security Approval Queue</span>
-        </h2>
-        <p className="text-xs text-slate-500 mt-1">
-          Review remediation proposals classified under the <strong className="text-slate-800">REVIEW</strong> tier before any changes are committed or pull requests opened.
-        </p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
+            <IconScale className="w-5 h-5 text-slate-700" />
+            <span>Human Security Approval Queue</span>
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Review persisted remediation proposals classified under the <strong className="text-slate-800">REVIEW</strong> tier before changes are committed or pull requests opened.
+          </p>
+        </div>
+        <button onClick={() => void onRefresh()} disabled={refreshing} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 shadow-2xs hover:bg-slate-50 disabled:opacity-60 cursor-pointer">
+          <IconRefresh className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-600' : 'text-slate-400'}`} />
+          Refresh
+        </button>
       </div>
+
+      {failed && (
+        <div role="alert" className="p-3.5 rounded-lg border bg-rose-50 border-rose-200 text-xs font-medium text-rose-900 flex items-center gap-2">
+          <IconAlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{queue ? 'Could not refresh approvals. The last loaded queue may be stale.' : 'Could not load approvals. Try refreshing the queue.'}</span>
+        </div>
+      )}
+
+      {!failed && supabase_status === 'unavailable' && (
+        <div role="alert" className="p-3.5 rounded-lg border bg-amber-50 border-amber-200 text-xs text-amber-900">
+          Supabase approvals could not be checked. Check Supabase credentials and network connectivity.
+        </div>
+      )}
 
       {plans.length > 0 && (
         <div className="flex flex-wrap gap-3">
@@ -134,21 +130,31 @@ export const PlanApproval: React.FC = () => {
           <div className="inline-block animate-spin rounded-full h-7 w-7 border-2 border-slate-300 border-t-sky-600 mb-3" />
           <p className="text-xs font-medium text-slate-600">Checking pending authorization ledger...</p>
         </div>
-      ) : plans.length === 0 ? (
+      ) : plans.length === 0 && unavailable ? null : plans.length === 0 ? (
         <div className="bg-white rounded-xl border border-slate-200 p-14 text-center shadow-2xs">
           <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-200/80 flex items-center justify-center text-emerald-600 mx-auto mb-3">
             <IconShieldCheck className="w-6 h-6" />
           </div>
-          <h3 className="text-sm font-bold text-slate-900">No Plans Awaiting Security Review</h3>
+          <h3 className="text-sm font-bold text-slate-900">No Pending Approvals Found</h3>
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-            All pending remediation proposals have either been authorized or automatically resolved through corporate whitelist policy.
+            {supabase_status === 'checked' && organization_slug
+              ? <>Supabase organization <strong>{organization_slug}</strong> returned no pending approvals.</>
+              : supabase_status === 'not_configured'
+                ? 'The offline approval queue is empty. Supabase is not configured on this server.'
+                : 'The server returned an empty approval queue.'}
           </p>
+          {recorded_pending_runs > 0 && (
+            <p className="text-xs text-slate-500 mt-2 max-w-md mx-auto">
+              Run history still contains {recorded_pending_runs} {recorded_pending_runs === 1 ? 'run marked' : 'runs marked'}
+              {' '}as awaiting review. Those runs have no actionable entry in this queue.
+            </p>
+          )}
         </div>
       ) : (
         <div className="space-y-5">
           {plans.map((p) => (
             <div
-              key={p.id}
+              key={p.approvalRequestId ?? `${p.repo}:${p.id}`}
               className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4"
             >
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-100 pb-3">
@@ -195,9 +201,15 @@ export const PlanApproval: React.FC = () => {
                 <h4 className="text-[11px] uppercase font-semibold text-slate-500 tracking-wider mb-1">
                   Proposed Diff Preview
                 </h4>
-                <pre className="bg-slate-950 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg overflow-x-auto shadow-inner leading-relaxed">
-                  {p.diff}
-                </pre>
+                {p.diff ? (
+                  <pre className="bg-slate-950 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg overflow-x-auto shadow-inner leading-relaxed">
+                    {p.diff}
+                  </pre>
+                ) : (
+                  <p className="text-xs text-slate-500 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                    No patch exists yet. VulnFlow generates the diff only after this approval gate is satisfied.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center gap-2.5 pt-1">

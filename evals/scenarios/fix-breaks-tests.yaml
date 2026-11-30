@@ -1,2 +1,14 @@
 # evals/scenarios/fix-breaks-tests.yaml
-# Scenario expecting patch rejection when tests fail during verification.
+# Scenario expecting failing tests after remediation to retry and escalate instead of merging.
+id: fix-breaks-tests
+name: Fix Breaks Tests Escalation
+kind: workflow
+repo: samples/npm-fix-breaks-tests
+ecosystem: npm
+scanner: trivy
+mode: pr
+report_fixture: data/fixtures/sample_trivy_report.json
+expected:
+  non_zero_exit: true
+  pr_created: false
+  verified: false

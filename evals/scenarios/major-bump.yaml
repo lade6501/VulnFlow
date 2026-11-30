@@ -1,2 +1,33 @@
 # evals/scenarios/major-bump.yaml
-# Scenario expecting human approval gate when major version bump is needed.
+# Scenario expecting major semver bumps to require human review approval.
+id: major-bump
+name: Major Version Bump Review Gate
+kind: workflow
+repo: samples/npm-major-bump
+ecosystem: npm
+scanner: trivy
+mode: pr
+override_manifest:
+  package.json:
+    name: sample-npm-major-bump
+    version: 1.0.0
+    dependencies:
+      express: 4.17.1
+    scripts:
+      test: "node -e \"process.exit(0)\""
+inline_report:
+  - package: npm:express
+    version: 4.17.1
+    cve:
+      - CVE-2024-29041
+    severity: HIGH
+    file_path: package.json
+    fix_versions:
+      - "5.0.0"
+expected:
+  exit_code: 10
+  terminal_status: pending_approval
+  risk_tier: review
+  target_package: npm:express
+  target_version: "5.0.0"
+  pr_created: false

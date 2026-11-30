@@ -1,2 +1,16 @@
 # evals/scenarios/banned-package.yaml
-# Scenario expecting detection and removal recommendations for banned packages.
+# Scenario expecting detection and exception ticket for banned packages.
+id: banned-package
+name: Banned Package Policy Block
+kind: workflow
+repo: samples/npm-banned-package
+ecosystem: npm
+scanner: trivy
+mode: pr
+report_fixture: data/fixtures/sample_banned_report.json
+expected:
+  exit_code: 20
+  terminal_status: blocked_policy
+  policy_status: banned
+  pr_created: false
+  ticket_created: true

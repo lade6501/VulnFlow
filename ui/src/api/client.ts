@@ -32,7 +32,7 @@ export interface PlanItem {
   findings_count?: number;
 }
 
-const API_BASE = import.meta.env?.VITE_API_BASE_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
 
 export async function fetchRuns(limit: number = 50): Promise<RunSummary[]> {
   const res = await fetch(`${API_BASE}/api/runs?limit=${limit}`);
@@ -57,6 +57,7 @@ export async function fetchRunReport(runId: string): Promise<string> {
 
 export interface PendingApprovalItem {
   id: string;
+  approvalRequestId?: string;
   repo: string;
   targetPackage: string;
   currentVersion: string;
@@ -68,22 +69,23 @@ export interface PendingApprovalItem {
   diff: string;
   requiredGroups?: string[];
   satisfiedGroups?: string[];
+  createdAt?: string;
 }
 
-export async function fetchPendingApprovals(repo?: string): Promise<PendingApprovalItem[]> {
-  try {
-    const url = repo ? `${API_BASE}/api/approvals?repo=${encodeURIComponent(repo)}` : `${API_BASE}/api/approvals`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.plans) && data.plans.length > 0) {
-        return data.plans;
-      }
-    }
-  } catch (err) {
-    console.warn('API call failed for approvals, falling back', err);
-  }
-  return [];
+export interface ApprovalQueue {
+  plans: PendingApprovalItem[];
+  supabase_status?: 'checked' | 'unavailable' | 'not_configured';
+  organization_slug?: string | null;
+  recorded_pending_runs?: number;
+}
+
+export async function fetchPendingApprovals(repo?: string): Promise<ApprovalQueue> {
+  const url = repo ? `${API_BASE}/api/approvals?repo=${encodeURIComponent(repo)}` : `${API_BASE}/api/approvals`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Approvals request failed (${res.status})`);
+  const data = await res.json();
+  if (!Array.isArray(data.plans)) throw new Error('Invalid approval list');
+  return data;
 }
 
 export async function submitPlanApproval(
@@ -118,9 +120,76 @@ export async function submitPlanApproval(
       terminalStatus: data.terminal_status,
     };
   } catch (err) {
-    console.warn('API call failed, operating in mock mode', err);
+    console.warn('Approval decision request failed', err);
     return { ok: false, status: 'error' };
   }
+}
+
+export interface EvalArtifact {
+  artifact: string;
+  generated_at?: string;
+  total_scenarios?: number;
+  passed_scenarios?: number;
+  failed_scenarios?: number;
+  pass_rate?: number;
+  metrics?: {
+    auto_fix_rate: number | null;
+    dedupe_ratio: number | null;
+    avg_time_to_verified_seconds: number | null;
+    policy_violations: number;
+    bad_fix_rate: number | null;
+    cost_per_finding_usd: number | null;
+  };
+  scenarios?: Array<{
+    id: string;
+    name: string;
+    ecosystem: string;
+    mode: string;
+    passed: boolean;
+    duration_seconds: number;
+    terminal_status: string;
+    exit_code: number;
+    details: string;
+  }>;
+}
+
+export interface MetricsData {
+  generated_at: string;
+  source: string;
+  window: { run_count: number; oldest_created_at: number | null; newest_created_at: number | null };
+  kpis: {
+    autonomous_fix_rate: number | null;
+    deduplication_ratio: number | null;
+    avg_time_to_verified_seconds: number | null;
+    verification_pass_rate: number | null;
+    bad_fix_rate: number | null;
+    policy_violations: number;
+    cost_per_finding_usd: number | null;
+  };
+  totals: {
+    findings: number;
+    deduped_findings: number;
+    plans: number;
+    attempted_fixes: number;
+    verified_fixes: number;
+    attempted_auto_fixes: number;
+    verified_auto_fixes: number;
+  };
+  resolution_distribution: { auto: number; review: number; blocked: number; self_corrected: number };
+  ecosystems: Array<{ name: string; runs: number; plans: number; percentage: number }>;
+  recent_runs: Array<{
+    run_id: string;
+    terminal_status: string;
+    created_at: number | string | null;
+    trace_url: string | null;
+  }>;
+  evaluation: EvalArtifact | null;
+}
+
+export async function fetchMetrics(limit: number = 500): Promise<MetricsData> {
+  const res = await fetch(`${API_BASE}/api/metrics?limit=${limit}`);
+  if (!res.ok) throw new Error(`Metrics request failed (${res.status})`);
+  return res.json();
 }
 
 export interface GraphData {

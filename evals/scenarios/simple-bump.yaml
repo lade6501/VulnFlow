@@ -1,2 +1,29 @@
 # evals/scenarios/simple-bump.yaml
 # Scenario expecting a clean version bump for a direct dependency.
+id: simple-bump
+name: Simple Approved Dependency Bump
+kind: workflow
+repo: samples/npm-simple-bump
+ecosystem: npm
+scanner: trivy
+mode: pr
+override_manifest:
+  package.json:
+    name: sample-npm-service
+    version: 1.0.0
+    dependencies:
+      lodash: 4.17.15
+    scripts:
+      test: "node -e \"process.exit(0)\""
+report_fixture: data/fixtures/sample_trivy_report.json
+mock_build_pass: true
+mock_clean_verify: true
+expected:
+  exit_code: 0
+  terminal_status: completed
+  risk_tier: auto
+  policy_status: approved
+  target_package: npm:lodash
+  target_version: "4.17.21"
+  pr_created: true
+  verified: true

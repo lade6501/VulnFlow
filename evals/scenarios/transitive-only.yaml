@@ -1,2 +1,16 @@
 # evals/scenarios/transitive-only.yaml
-# Scenario expecting root-cause resolution for a transitive vulnerability.
+# Scenario expecting transitive dependency root-cause grouping to direct parent.
+id: transitive-only
+name: Transitive Root-Cause Grouping
+kind: workflow
+repo: samples/npm-transitive-only
+ecosystem: npm
+scanner: trivy
+mode: report
+report_fixture: data/fixtures/sample_transitive_report.json
+expected:
+  exit_code: 0
+  terminal_status: completed
+  root_cause_package: npm:my-frontend-lib
+  is_direct: false
+  policy_status: approved
