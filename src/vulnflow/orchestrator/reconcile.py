@@ -29,7 +29,9 @@ from vulnflow.orchestrator.identity import (
     assign_plan_identity,
     derive_branch_name,
     derive_campaign_key,
+    infer_plan_ecosystem,
     parse_pr_marker,
+    parse_pr_markers,
     resolve_repo_id,
 )
 
@@ -156,22 +158,26 @@ def _decide_plan_outcome(
                 "outcome": ReconcileOutcome.SKIPPED_CONFLICT.value,
                 "pr_number": pr.get("pr_number"),
                 "pr_url": pr.get("pr_url"),
+                "pr_covers_plan": False,
                 "expected_remote_sha": branch_info.get("sha"),
                 "bot_authored_only": False,
                 "reason": "Open PR branch contains commits not authored by VulnFlow bot",
             }
-        marker = parse_pr_marker(pr.get("body"), plan_key=plan.plan_key) or parse_pr_marker(
-            pr.get("body")
-        )
+        pr_body = pr.get("body")
+        all_markers = parse_pr_markers(pr_body)
+        exact_marker = parse_pr_marker(pr_body, plan_key=plan.plan_key)
+        marker = exact_marker or (all_markers[0] if all_markers else None)
         marker_fp = marker.get("fingerprint") if marker else None
+        pr_covers_plan = bool(exact_marker) or (not all_markers)
         base_moved = bool(
             default_sha and pr.get("base_sha") and str(pr.get("base_sha")) != str(default_sha)
         )
-        if marker_fp == plan.fingerprint and not base_moved:
+        if pr_covers_plan and marker_fp == plan.fingerprint and not base_moved:
             return {
                 "outcome": ReconcileOutcome.UNCHANGED.value,
                 "pr_number": pr.get("pr_number"),
                 "pr_url": pr.get("pr_url"),
+                "pr_covers_plan": True,
                 "expected_remote_sha": (branch_info or {}).get("sha") or pr.get("head_sha"),
                 "bot_authored_only": bot_only,
                 "reason": "Open PR already matches current plan fingerprint",
@@ -180,9 +186,14 @@ def _decide_plan_outcome(
             "outcome": ReconcileOutcome.UPDATED.value,
             "pr_number": pr.get("pr_number"),
             "pr_url": pr.get("pr_url"),
+            "pr_covers_plan": pr_covers_plan,
             "expected_remote_sha": (branch_info or {}).get("sha") or pr.get("head_sha"),
             "bot_authored_only": bot_only,
-            "reason": "Open PR needs update (fingerprint or base branch changed)",
+            "reason": (
+                "Open PR needs update (fingerprint or base branch changed)"
+                if pr_covers_plan
+                else "Open PR on branch does not yet include this plan"
+            ),
         }
 
     if merged_prs:
@@ -270,13 +281,19 @@ def reconcile_node(
             and (p.target_version or p.action == RemediationAction.REPLACE)
             and p.risk_tier != RiskTier.BLOCKED
         ]
-        if len(dep_plans) > 1:
-            camp_key = derive_campaign_key(
-                repo_id, [p.plan_key for p in dep_plans if p.plan_key]
-            )
-            camp_branch = derive_branch_name(camp_key, is_campaign=True)
-            for p in dep_plans:
-                p.branch_name = camp_branch
+        dep_plans_by_eco: Dict[str, List[RemediationPlan]] = {}
+        for p in dep_plans:
+            dep_plans_by_eco.setdefault(
+                infer_plan_ecosystem(p, state.ecosystem), []
+            ).append(p)
+        for eco_plans in dep_plans_by_eco.values():
+            if len(eco_plans) > 1:
+                camp_key = derive_campaign_key(
+                    repo_id, [p.plan_key for p in eco_plans if p.plan_key]
+                )
+                camp_branch = derive_branch_name(camp_key, is_campaign=True)
+                for p in eco_plans:
+                    p.branch_name = camp_branch
 
         cooldown_days = settings.reconcile.rejected_cooldown_days
         inspected_by_branch: Dict[str, Dict[str, Any]] = {}
@@ -316,17 +333,30 @@ def reconcile_node(
                 )
 
             outcome = str(decision["outcome"])
+            pr_covers_plan = bool(decision.get("pr_covers_plan", True))
+            reported_pr_num = (
+                decision.get("pr_number")
+                if (outcome == ReconcileOutcome.UNCHANGED.value or pr_covers_plan)
+                else None
+            )
+            reported_pr_url = (
+                decision.get("pr_url")
+                if (outcome == ReconcileOutcome.UNCHANGED.value or pr_covers_plan)
+                else None
+            )
             plan.reconcile_outcome = outcome
-            plan.existing_pr_number = decision.get("pr_number")
-            plan.existing_pr_url = decision.get("pr_url")
-            if outcome in (ReconcileOutcome.UNCHANGED.value, ReconcileOutcome.UPDATED.value):
+            plan.existing_pr_number = reported_pr_num
+            plan.existing_pr_url = reported_pr_url
+            if outcome == ReconcileOutcome.UNCHANGED.value or (
+                outcome == ReconcileOutcome.UPDATED.value and pr_covers_plan
+            ):
                 if outcome == ReconcileOutcome.UNCHANGED.value:
                     plan.requires_approval = False
                 global_approval_gate.record_applied_pr(
                     state,
                     plan,
-                    decision.get("pr_number"),
-                    decision.get("pr_url"),
+                    reported_pr_num,
+                    reported_pr_url,
                 )
             elif outcome == ReconcileOutcome.SKIPPED_REJECTED.value:
                 plan.requires_approval = False
@@ -360,8 +390,8 @@ def reconcile_node(
                 "fingerprint": plan.fingerprint,
                 "branch": branch,
                 "outcome": outcome,
-                "pr_number": decision.get("pr_number"),
-                "pr_url": decision.get("pr_url"),
+                "pr_number": reported_pr_num,
+                "pr_url": reported_pr_url,
                 "expected_remote_sha": decision.get("expected_remote_sha"),
                 "bot_authored_only": bool(decision.get("bot_authored_only", True)),
                 "merged_sha": decision.get("merged_sha"),
@@ -378,8 +408,8 @@ def reconcile_node(
                     "fingerprint": plan.fingerprint,
                     "branch": branch,
                     "outcome": outcome,
-                    "pr_number": decision.get("pr_number"),
-                    "pr_url": decision.get("pr_url"),
+                    "pr_number": reported_pr_num,
+                    "pr_url": reported_pr_url,
                 },
             )
             if outcome == ReconcileOutcome.SKIPPED_CONFLICT.value:

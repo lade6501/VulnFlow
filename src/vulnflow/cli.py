@@ -274,6 +274,11 @@ def _print_execution_summary(result: VulnFlowState) -> None:
                 summary_info = f"({payload.get('target_package')} -> {payload.get('target_version')})"
             elif "branch" in payload and "file" in payload:
                 summary_info = f"({payload.get('file')} on {payload.get('branch')})"
+            elif ev_name == "PLAN_RECONCILED":
+                pid = payload.get("plan_id", "")
+                out = payload.get("outcome", "")
+                url = payload.get("pr_url")
+                summary_info = f"({pid}: {out} -> {url})" if url else f"({pid}: {out})"
             elif "pr_url" in payload:
                 summary_info = f"({payload.get('pr_url')})"
             elif "rescan_clean" in payload:

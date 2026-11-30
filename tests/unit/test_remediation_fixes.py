@@ -12,17 +12,23 @@ from unittest.mock import patch
 import pytest
 
 from vulnflow.agents.secrets import SecretsAgent
+from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
 from vulnflow.contracts.remediation_plan import (
     PolicyResult,
+    ReconcileOutcome,
     RemediationAction,
     RemediationPlan,
     RiskTier,
 )
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.mcp_servers import external as external_mcp
 from vulnflow.mcp_servers.git_server import GitServer
+from vulnflow.orchestrator.identity import assign_plan_identity, build_pr_marker
 from vulnflow.orchestrator.nodes import fix_node
 from vulnflow.orchestrator.nodes import test_node as orchestrator_test_node
+from vulnflow.orchestrator.reconcile import reconcile_node
 from vulnflow.orchestrator.routing import route_after_test
+from vulnflow.reporting.builder import build_run_report
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -232,3 +238,189 @@ def test_state_max_retries_reads_from_env(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setenv("VULNFLOW_MAX_RETRIES", "invalid")
     assert VulnFlowState().max_retries == 2
+
+
+def test_reconcile_isolates_ecosystems_and_does_not_stamp_unrelated_plans_with_pr(
+    tmp_path: Path,
+) -> None:
+    plan_npm_1 = RemediationPlan(
+        id="PLAN-NPM-1",
+        finding_ids=["FND-NPM-1"],
+        root_cause_id="PKG-npm:handlebars",
+        target_package="npm:handlebars",
+        target_version="4.7.8",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+    )
+    plan_npm_2 = RemediationPlan(
+        id="PLAN-NPM-2",
+        finding_ids=["FND-NPM-2"],
+        root_cause_id="PKG-npm:axios",
+        target_package="npm:axios",
+        target_version="1.7.4",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+    )
+    plan_pip = RemediationPlan(
+        id="PLAN-PIP-1",
+        finding_ids=["FND-PIP-1"],
+        root_cause_id="PKG-pip:lxml",
+        target_package="pip:lxml",
+        target_version="5.3.0",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+    )
+    assign_plan_identity(plan_pip, repo_id="acme/demo")
+    pip_marker = build_pr_marker(plan_pip.plan_key or "", plan_pip.fingerprint or "", "RUN-prev")
+
+    class _MockBridge:
+        token = "tok"
+
+        def is_configured(self) -> bool:
+            return True
+
+        def get_default_branch(self, owner: str, repo: str) -> dict[str, str]:
+            del owner, repo
+            return {"name": "main", "sha": "base-sha"}
+
+        def get_branch(self, owner: str, repo: str, branch: str) -> dict[str, str] | None:
+            del owner, repo
+            if branch == plan_pip.branch_name:
+                return {"name": branch, "sha": "pip-head"}
+            return None
+
+        def list_branch_commits(
+            self, owner: str, repo: str, branch: str, base_branch: str | None = None
+        ) -> list[dict[str, str]]:
+            del owner, repo, branch, base_branch
+            return [{"author_email": "bot@vulnflow.dev", "author_name": "VulnFlow Bot"}]
+
+        def list_pull_requests(
+            self, owner: str, repo: str, *, head: str | None = None, state: str = "all"
+        ) -> list[dict[str, object]]:
+            del owner, repo, state
+            head_ref = head.split(":", 1)[1] if head and ":" in head else head
+            if head_ref == plan_pip.branch_name:
+                return [
+                    {
+                        "pr_number": 7,
+                        "pr_url": "https://github.com/acme/demo/pull/7",
+                        "state": "open",
+                        "body": f"Fix lxml\n\n{pip_marker}",
+                        "base_sha": "base-sha",
+                        "head_sha": "pip-head",
+                    }
+                ]
+            return []
+
+    findings = [
+        Finding(
+            id="FND-NPM-1",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo="acme/demo",
+            package="npm:handlebars",
+            version="4.7.6",
+            cve=["CVE-2021-23369"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="package.json"),
+        ),
+        Finding(
+            id="FND-NPM-2",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo="acme/demo",
+            package="npm:axios",
+            version="0.21.1",
+            cve=["CVE-2021-3749"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="package.json"),
+        ),
+        Finding(
+            id="FND-PIP-1",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo="acme/demo",
+            package="pip:lxml",
+            version="4.9.1",
+            cve=["CVE-2022-2309"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="requirements.txt"),
+        ),
+    ]
+    state = VulnFlowState(
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        findings=findings,
+        deduped_findings=findings,
+        root_cause_groups=[
+            {"root_cause_id": "PKG-npm:handlebars", "findings": [findings[0].to_dict()]},
+            {"root_cause_id": "PKG-npm:axios", "findings": [findings[1].to_dict()]},
+            {"root_cause_id": "PKG-pip:lxml", "findings": [findings[2].to_dict()]},
+        ],
+        plans=[plan_npm_1, plan_npm_2, plan_pip],
+    )
+
+    git_srv = GitServer()
+    with (
+        patch.object(external_mcp, "github_mcp_bridge", _MockBridge()),
+        patch("vulnflow.orchestrator.reconcile.git_server", git_srv),
+        patch.object(GitServer, "_extract_repo_name", return_value="acme/demo"),
+        patch("vulnflow.orchestrator.reconcile.sync_approvals_with_github"),
+        patch("vulnflow.orchestrator.reconcile.global_approval_gate.record_applied_pr") as rec_pr,
+    ):
+        reconcile_node(state)
+
+    # npm plans share one campaign branch; pip:lxml keeps its own branch and PR #7
+    assert plan_npm_1.branch_name == plan_npm_2.branch_name
+    assert plan_npm_1.branch_name != plan_pip.branch_name
+    assert plan_npm_1.reconcile_outcome == ReconcileOutcome.CREATED.value
+    assert plan_npm_2.reconcile_outcome == ReconcileOutcome.CREATED.value
+    assert plan_npm_1.existing_pr_number is None
+    assert plan_npm_2.existing_pr_number is None
+    assert plan_pip.reconcile_outcome == ReconcileOutcome.UNCHANGED.value
+    assert plan_pip.existing_pr_number == 7
+    assert rec_pr.call_count == 1
+
+    # Also verify that even on a shared branch, an open PR without a plan's marker does not mark it "fix in progress"
+    plan_npm_3 = RemediationPlan(
+        id="PLAN-NPM-3",
+        finding_ids=["FND-NPM-2"],
+        root_cause_id="PKG-npm:axios",
+        target_package="npm:axios",
+        target_version="1.7.4",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+        branch_name=plan_pip.branch_name,
+    )
+    assign_plan_identity(plan_npm_3, repo_id="acme/demo")
+    shared_state = VulnFlowState(
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        findings=findings,
+        deduped_findings=findings,
+        root_cause_groups=[
+            {"root_cause_id": "PKG-npm:axios", "findings": [findings[1].to_dict()]},
+            {"root_cause_id": "PKG-pip:lxml", "findings": [findings[2].to_dict()]},
+        ],
+        plans=[plan_npm_3, plan_pip],
+    )
+    with (
+        patch.object(external_mcp, "github_mcp_bridge", _MockBridge()),
+        patch("vulnflow.orchestrator.reconcile.git_server", git_srv),
+        patch.object(GitServer, "_extract_repo_name", return_value="acme/demo"),
+        patch("vulnflow.orchestrator.reconcile.sync_approvals_with_github"),
+        patch("vulnflow.orchestrator.reconcile.global_approval_gate.record_applied_pr"),
+    ):
+        reconcile_node(shared_state)
+
+    assert plan_npm_3.reconcile_outcome == ReconcileOutcome.UPDATED.value
+    assert plan_npm_3.existing_pr_number is None
+    report = build_run_report(shared_state)
+    rc_by_id = {rc.root_cause_id: rc for rc in report.root_causes}
+    assert rc_by_id["PKG-pip:lxml"].fix_status_note == "fix in progress (PR #7)"
+    assert rc_by_id["PKG-npm:axios"].fix_status_note is None

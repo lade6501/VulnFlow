@@ -53,6 +53,7 @@ from vulnflow.orchestrator.approval import (
 from vulnflow.orchestrator.identity import (
     assign_plan_identity,
     build_pr_marker,
+    infer_plan_ecosystem,
     resolve_repo_id,
 )
 from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES, is_patchable_plan
@@ -979,101 +980,75 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 return True
             return git_server.git_has_branch(branch, worktree)
 
-        # Multi-dependency campaign batching (Capability 2)
-        if len(dep_plans) > 1:
-            reconciled_branch = next(
-                (
-                    p.branch_name
-                    for p in dep_plans
-                    if p.branch_name and p.branch_name.startswith("vulnflow/campaign-")
-                ),
-                None,
-            )
-            campaign_branch = reconciled_branch or f"vulnflow/campaign-{state.run_id[:8]}"
-            _require_tool_status(
-                git_server.git_branch(
-                    campaign_branch,
-                    worktree,
-                    base_branch=base_branch,
-                    replace_existing=_should_replace_branch(campaign_branch, dep_plans),
-                ),
-                "created",
-                f"Create branch {campaign_branch}",
-            )
-            if campaign_branch not in state.created_branches:
-                state.created_branches.append(campaign_branch)
-            state.append_audit(
-                "BRANCH_CREATED",
-                "git_server",
-                {"branch": campaign_branch, "repo": state.repo_path, "campaign": True},
-            )
+        # Group dependency plans by reconciled branch, or by ecosystem when run standalone
+        dep_branch_groups: dict[str, list[RemediationPlan]] = {}
+        unbranched_by_eco: dict[str, list[RemediationPlan]] = {}
+        for p in dep_plans:
+            if p.branch_name:
+                dep_branch_groups.setdefault(p.branch_name, []).append(p)
+            else:
+                eco = infer_plan_ecosystem(p, state.ecosystem)
+                unbranched_by_eco.setdefault(eco, []).append(p)
 
-            for p in dep_plans:
-                patch_record = _apply_dependency_bump(
-                    p, campaign_branch, is_campaign=True
-                )
-                patches.append(patch_record)
+        multi_eco_campaigns = sum(1 for pls in unbranched_by_eco.values() if len(pls) > 1)
+        for eco, eco_plans in unbranched_by_eco.items():
+            if len(eco_plans) > 1:
+                eco_suffix = f"{eco.lower()}-" if multi_eco_campaigns > 1 else ""
+                b_name = f"vulnflow/campaign-{eco_suffix}{state.run_id[:8]}"
+            else:
+                p0 = eco_plans[0]
+                b_name = f"vulnflow/fix-{p0.root_cause_id.replace(':', '-').replace('PKG-', '')}"
+            dep_branch_groups.setdefault(b_name, []).extend(eco_plans)
 
-            _update_npm_lockfile(patches)
-            pkgs_str = ", ".join(
-                p.target_package or p.root_cause_id.replace("PKG-", "")
-                for p in dep_plans
-            )
-            commit_msg = f"fix(deps): campaign remediation for {pkgs_str}"
-            _require_tool_status(
-                git_server.git_commit(commit_msg, worktree),
-                "committed",
-                f"Commit branch {campaign_branch}",
-            )
-            state.append_audit(
-                "COMMIT_CREATED",
-                "git_server",
-                {"branch": campaign_branch, "message": commit_msg, "campaign": True},
-            )
-
-            if base_branch:
-                git_server.git_checkout(base_branch, worktree)
-
-        elif len(dep_plans) == 1:
-            p = dep_plans[0]
-            branch_name = p.branch_name or (
-                f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('PKG-', '')}"
-            )
+        for branch_name, branch_dep_plans in dep_branch_groups.items():
+            is_campaign = len(branch_dep_plans) > 1 or branch_name.startswith("vulnflow/campaign-")
             _require_tool_status(
                 git_server.git_branch(
                     branch_name,
                     worktree,
                     base_branch=base_branch,
-                    replace_existing=_should_replace_branch(branch_name, [p]),
+                    replace_existing=_should_replace_branch(branch_name, branch_dep_plans),
                 ),
                 "created",
                 f"Create branch {branch_name}",
             )
             if branch_name not in state.created_branches:
                 state.created_branches.append(branch_name)
-            state.append_audit(
-                "BRANCH_CREATED",
-                "git_server",
-                {"branch": branch_name, "repo": state.repo_path},
-            )
+            branch_audit: dict[str, Any] = {"branch": branch_name, "repo": state.repo_path}
+            if is_campaign:
+                branch_audit["campaign"] = True
+            state.append_audit("BRANCH_CREATED", "git_server", branch_audit)
 
-            patch_record = _apply_dependency_bump(p, branch_name, is_campaign=False)
-            commit_msg = f"fix(deps): bump {p.target_package} to {p.target_version}"
-            lockfile_updated = _update_npm_lockfile([patch_record])
+            branch_patches: list[dict[str, Any]] = []
+            for p in branch_dep_plans:
+                patch_record = _apply_dependency_bump(
+                    p, branch_name, is_campaign=is_campaign
+                )
+                branch_patches.append(patch_record)
+                patches.append(patch_record)
+
+            lockfile_updated = _update_npm_lockfile(branch_patches)
+            if len(branch_dep_plans) > 1:
+                pkgs_str = ", ".join(
+                    p.target_package or p.root_cause_id.replace("PKG-", "")
+                    for p in branch_dep_plans
+                )
+                commit_msg = f"fix(deps): campaign remediation for {pkgs_str}"
+                commit_file = None
+            else:
+                p0 = branch_dep_plans[0]
+                commit_msg = f"fix(deps): bump {p0.target_package} to {p0.target_version}"
+                commit_file = None if lockfile_updated else branch_patches[0]["file"]
+
             _require_tool_status(
-                git_server.git_commit(
-                    commit_msg, worktree,
-                    file_path=None if lockfile_updated else patch_record["file"],
-                ),
+                git_server.git_commit(commit_msg, worktree, file_path=commit_file),
                 "committed",
                 f"Commit branch {branch_name}",
             )
-            state.append_audit(
-                "COMMIT_CREATED",
-                "git_server",
-                {"branch": branch_name, "message": commit_msg},
-            )
-            patches.append(patch_record)
+            commit_audit: dict[str, Any] = {"branch": branch_name, "message": commit_msg}
+            if is_campaign:
+                commit_audit["campaign"] = True
+            state.append_audit("COMMIT_CREATED", "git_server", commit_audit)
 
             if base_branch:
                 git_server.git_checkout(base_branch, worktree)
