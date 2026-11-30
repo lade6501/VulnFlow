@@ -93,6 +93,29 @@ def compute_plan_fingerprint(plan: RemediationPlan) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def infer_plan_ecosystem(
+    plan: RemediationPlan,
+    default_ecosystem: str = "npm",
+) -> str:
+    """Infer normalized package ecosystem for a dependency remediation plan."""
+    for candidate in (plan.target_package or "", plan.root_cause_id or ""):
+        lower = candidate.lower()
+        if "pip:" in lower or "pypi:" in lower or "python:" in lower:
+            return "PyPI"
+        if "npm:" in lower or "node:" in lower:
+            return "npm"
+        if "maven:" in lower:
+            return "maven"
+    norm = (default_ecosystem or "npm").strip().lower()
+    if norm in {"pip", "pypi", "python"}:
+        return "PyPI"
+    if norm in {"npm", "node"}:
+        return "npm"
+    if norm == "maven":
+        return "maven"
+    return norm or "npm"
+
+
 def derive_campaign_key(repo_id: str, plan_keys: List[str]) -> str:
     """Compute a stable SHA-256 key for a multi-plan dependency campaign."""
     payload = {
