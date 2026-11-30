@@ -66,7 +66,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabType>(readTab);
   const [menuOpen, setMenuOpen] = useState(false);
   const approvals = usePolling(fetchPendingApprovals, 30_000);
-  const runs = usePolling(fetchRuns, runPollInterval, activeTab === 'runs');
+  const runs = usePolling(fetchRuns, runPollInterval, activeTab === 'runs' || activeTab === 'graph');
   const pendingApprovalsCount = approvals.data?.plans.length ?? 0;
   const approvalStatusUnavailable = approvals.failed || approvals.data?.supabase_status === 'unavailable';
 
@@ -89,7 +89,7 @@ export function App() {
           />
         );
       case 'graph':
-        return <GraphExplorer />;
+        return <GraphExplorer runs={runs.data} failed={runs.failed} refreshing={runs.refreshing} onRefresh={runs.refresh} />;
       case 'exceptions':
         return <PolicyExceptions />;
       case 'expiry':

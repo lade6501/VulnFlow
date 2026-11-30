@@ -51,8 +51,12 @@ function RunStatus({ run }: { run: RunSummary }) {
 export function Runs({ data, refreshing, failed, onRefresh }: RunsProps) {
   const [filter, setFilter] = useState<number | undefined>();
   const [query, setQuery] = useState('');
-  const [selectedRunReport, setSelectedRunReport] = useState<{ runId: string; markdown: string } | null>(null);
-  const [reportLoading, setReportLoading] = useState(false);
+  const [selectedRunReport, setSelectedRunReport] = useState<{
+    runId: string;
+    markdown: string | null;
+    error: boolean;
+  } | null>(null);
+  const [reportLoadingId, setReportLoadingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyError, setCopyError] = useState(false);
 
@@ -75,10 +79,20 @@ export function Runs({ data, refreshing, failed, onRefresh }: RunsProps) {
   };
 
   const openReport = async (runId: string) => {
-    setReportLoading(true);
-    const markdown = await fetchRunReport(runId);
-    setSelectedRunReport({ runId, markdown });
-    setReportLoading(false);
+    setSelectedRunReport({ runId, markdown: null, error: false });
+    setReportLoadingId(runId);
+    try {
+      const markdown = await fetchRunReport(runId);
+      setSelectedRunReport((current) => (
+        current?.runId === runId ? { runId, markdown, error: false } : current
+      ));
+    } catch {
+      setSelectedRunReport((current) => (
+        current?.runId === runId ? { runId, markdown: null, error: true } : current
+      ));
+    } finally {
+      setReportLoadingId((current) => current === runId ? null : current);
+    }
   };
 
   return (
@@ -182,7 +196,18 @@ export function Runs({ data, refreshing, failed, onRefresh }: RunsProps) {
                       </p>
                     </td>
                     <td data-column="report" className="text-right">
-                      <button type="button" className="dashboard-button whitespace-nowrap" disabled={reportLoading} onClick={() => void openReport(run.run_id)}><IconFileText className="size-4" /> Report</button>
+                      <button
+                        type="button"
+                        className="dashboard-button whitespace-nowrap"
+                        disabled={reportLoadingId !== null}
+                        onClick={() => void openReport(run.run_id)}
+                      >
+                        {reportLoadingId === run.run_id ? (
+                          <><span className="size-4 animate-spin rounded-full border-2 border-violet-200 border-t-violet-700" aria-hidden="true" /> Loading…</>
+                        ) : (
+                          <><IconFileText className="size-4" /> Report</>
+                        )}
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -192,7 +217,16 @@ export function Runs({ data, refreshing, failed, onRefresh }: RunsProps) {
         )}
       </section>
 
-      {selectedRunReport && <ReportModal runId={selectedRunReport.runId} markdown={selectedRunReport.markdown} onClose={() => setSelectedRunReport(null)} />}
+      {selectedRunReport && (
+        <ReportModal
+          runId={selectedRunReport.runId}
+          markdown={selectedRunReport.markdown ?? ''}
+          loading={selectedRunReport.markdown === null && !selectedRunReport.error}
+          error={selectedRunReport.error}
+          onRetry={() => void openReport(selectedRunReport.runId)}
+          onClose={() => setSelectedRunReport(null)}
+        />
+      )}
     </div>
   );
 }

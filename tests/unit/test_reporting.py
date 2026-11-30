@@ -166,7 +166,7 @@ def test_renderer_golden_hashes() -> None:
     html_hash = hashlib.sha256(generate_html_report(report).encode()).hexdigest()
     assert (
         markdown_hash
-        == "810717436348689707844241174f0d293c28482f2f854d1b539357759d18f680"
+        == "2b1e83aba2a96411b5eb517a303cf577b1b57d0cbd643965ff85170f034e8d31"
     )
     assert (
         html_hash == "c1eee330fbfd945d5218678e0fd651bd151311c894170f1231c3e6530e6c963a"
@@ -806,3 +806,35 @@ def test_unchanged_secret_plan_with_open_pr_and_vuln_keyword_filtering() -> None
     assert sec_campaign.status == "opened"
     assert sec_campaign.branch == "vulnflow/fix-secret-credentials-e1a2cb5d"
     assert sec_campaign.pr_url == "https://github.com/acme/demo/pull/6"
+
+
+def test_markdown_diff_blocks_and_code_spans_render_cleanly() -> None:
+    """Markdown diffs render in unindented fences and code spans avoid literal backslashes."""
+    state = report_state()
+    state.plans[0].target_package = "pip:lxml"
+    state.plans[0].root_cause_id = "PKG-pip:lxml"
+    state.patches = [
+        {
+            "plan_id": state.plans[0].id,
+            "file": "requirements.txt",
+            "diff": "--- requirements.txt\n+++ requirements.txt\n- lxml==4.3.0\n+ lxml==6.1.0",
+            "result": {"status": "applied"},
+        },
+        {
+            "plan_id": state.plans[0].id,
+            "file": "requirements.txt",
+            "diff": "--- requirements.txt\n+++ requirements.txt\n- urllib3==1.26.5\n+ urllib3==2.0.7",
+            "result": {"status": "applied"},
+        },
+    ]
+
+    report = build_run_report(state, generated_at=FIXED_TIME)
+    md = generate_markdown_report(report)
+
+    assert "(`requirements.txt`)" in md
+    assert "requirements\\.txt" not in md
+    assert "\n```diff\n--- requirements.txt\n+++ requirements.txt\n- lxml==4.3.0\n+ lxml==6.1.0\n```\n" in md
+    assert "  ```diff" not in md
+    assert "- `requirements.txt` — `executed`; +2 / -2 lines." in md
+    assert md.count("- `requirements.txt` — `executed`") == 1
+    assert "[report.html](report.html)" in md
