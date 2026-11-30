@@ -1109,9 +1109,16 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
             total_modified = 0
             diff_summaries: list[str] = []
 
+            repo_resolved = repo_p.resolve()
             for file_rel, items in files_map.items():
-                target_file_path = repo_p / file_rel
-                if Path(file_rel).is_absolute() or target_file_path.resolve() != target_file_path:
+                rel_path = Path(file_rel)
+                target_file_path = repo_resolved / rel_path
+                resolved_target = target_file_path.resolve()
+                if (
+                    rel_path.is_absolute()
+                    or not resolved_target.is_relative_to(repo_resolved)
+                    or target_file_path.is_symlink()
+                ):
                     raise RuntimeError("Refusing to modify a secret finding outside its tracked repository path")
 
                 if target_file_path.exists():
@@ -1128,6 +1135,13 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                                 rule_id=rule_id,
                                 line_no=line_no + line_offset if line_no else None,
                             )
+                            if updated_content == current_content:
+                                logger.warning(
+                                    "Secret remediation produced no diff for %s (rule=%s, line=%s)",
+                                    file_rel,
+                                    rule_id,
+                                    line_no,
+                                )
                             # Python remediation may prepend an import before subsequent findings.
                             line_offset += updated_content.count("\n") - current_content.count("\n")
                             current_content = updated_content
@@ -1165,30 +1179,37 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                             exc,
                         )
 
-            commit_msg = (
-                "fix(security): rotate exposed credentials and migrate to env vars"
-            )
-            _require_tool_status(
-                git_server.git_commit(commit_msg, worktree),
-                "committed",
-                f"Commit branch {branch_name}",
-            )
-            state.append_audit(
-                "COMMIT_CREATED",
-                "git_server",
-                {"branch": branch_name, "message": commit_msg},
-            )
+            if total_modified > 0:
+                commit_msg = (
+                    "fix(security): rotate exposed credentials and migrate to env vars"
+                )
+                _require_tool_status(
+                    git_server.git_commit(commit_msg, worktree),
+                    "committed",
+                    f"Commit branch {branch_name}",
+                )
+                state.append_audit(
+                    "COMMIT_CREATED",
+                    "git_server",
+                    {"branch": branch_name, "message": commit_msg},
+                )
 
-            patches.append(
-                {
-                    "plan_id": p.id,
-                    "branch": branch_name,
-                    "file": ", ".join(files_map.keys()),
-                    "diff": "\n".join(diff_summaries)
-                    or "--- credentials\n+++ env vars",
-                    "result": {"status": "applied", "modified_files": total_modified},
-                }
-            )
+                patches.append(
+                    {
+                        "plan_id": p.id,
+                        "branch": branch_name,
+                        "file": ", ".join(files_map.keys()),
+                        "diff": "\n".join(diff_summaries)
+                        or "--- credentials\n+++ env vars",
+                        "result": {"status": "applied", "modified_files": total_modified},
+                    }
+                )
+            else:
+                logger.warning(
+                    "Secret rotation plan %s produced no file modifications on branch %s; skipping commit",
+                    p.id,
+                    branch_name,
+                )
 
             if base_branch:
                 git_server.git_checkout(base_branch, worktree)
@@ -1282,13 +1303,18 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                     # 2. If refactoring was not applied or test still failed, trigger traditional failure analysis
                     if not is_passed:
                         previous_version = plan.target_version
+                        previous_tier = plan.risk_tier
                         default_fixer_agent.analyze_failure_and_correct(
                             plan=plan,
                             test_output=res.get("output", ""),
                             retry_count=state.retry_count,
                             max_retries=state.max_retries,
                         )
-                        res["retry_available"] = plan.target_version != previous_version
+                        tier_unchanged = plan.risk_tier == previous_tier
+                        res["retry_available"] = (
+                            plan.target_version != previous_version
+                            or (tier_unchanged and state.retry_count < state.max_retries)
+                        )
                         state.append_audit(
                             "SELF_CORRECTION_TRIGGERED",
                             "fixer_agent",

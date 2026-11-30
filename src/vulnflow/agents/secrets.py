@@ -132,20 +132,166 @@ class SecretsAgent:
             env_expr = self.get_env_expression(clean_var, file_suffix)
 
             new_line = f"{prefix}{var_name}{infix}{env_expr}{suffix}"
-            if not new_line.endswith("\n") and lines[target_idx].endswith("\n"):
-                new_line += "\n"
-            old_line = lines[target_idx]
-            lines[target_idx] = new_line
-            new_content = "".join(lines)
+            return self._finalize_line_replacement(
+                lines=lines,
+                target_idx=target_idx,
+                new_line=new_line,
+                file_suffix=file_suffix,
+            )
 
-            # Ensure 'import os' is present for Python files using os.getenv
-            if file_suffix.lower() in (".py", ".pyw") and "import os" not in new_content:
-                new_content = "import os\n" + new_content
-
-            diff = f"--- target\n+++ target\n- {old_line.strip()}\n+ {new_line.strip()}"
-            return new_content, diff
+        # Priority 3: Inline keyword arguments, assert comparisons, f-strings, and bare string literals
+        inline_result = self._remediate_inline_secret(
+            lines=lines,
+            file_suffix=file_suffix,
+            clean_rule=clean_rule,
+            line_no=line_no,
+        )
+        if inline_result is not None:
+            return inline_result
 
         return content, ""
+
+    @staticmethod
+    def _is_already_env_lookup(line: str, match_start: int, val: str) -> bool:
+        """Return True when a matched literal is already an environment variable reference."""
+        if val.startswith("${") and val.endswith("}"):
+            return True
+        prefix = line[:match_start].rstrip()
+        env_prefixes = (
+            "os.getenv(",
+            "os.Getenv(",
+            "System.getenv(",
+            "Environment.GetEnvironmentVariable(",
+            "std::env::var(",
+            "getenv(",
+            "ENV[",
+        )
+        return any(prefix.endswith(ep) for ep in env_prefixes)
+
+    @staticmethod
+    def _matches_rule_key(var_name: str, line_text: str, clean_rule: str) -> bool:
+        """Check whether a variable/key name or line context aligns with the secret rule."""
+        var_lower = var_name.lower()
+        line_lower = line_text.lower()
+        rule_tokens = [tok for tok in clean_rule.split("_") if len(tok) >= 3]
+        if "slack" in clean_rule and ("slack" in var_lower or "slack.com" in line_lower):
+            return True
+        if "aws" in clean_rule and (
+            "aws" in var_lower
+            or "access_key" in var_lower
+            or "secret_key" in var_lower
+            or "akia" in line_lower
+        ):
+            return True
+        if ("ssn" in clean_rule or "pii" in clean_rule) and ("ssn" in var_lower or "pii" in var_lower):
+            return True
+        if any(tok in var_lower for tok in rule_tokens):
+            return True
+        return any(
+            k in var_lower
+            for k in ("api", "secret", "token", "password", "passwd", "pwd", "key", "auth", "credential", "private")
+        )
+
+    def _finalize_line_replacement(
+        self,
+        lines: List[str],
+        target_idx: int,
+        new_line: str,
+        file_suffix: str,
+    ) -> Tuple[str, str]:
+        """Apply a single-line replacement, ensure Python `import os`, and build a diff."""
+        old_line = lines[target_idx]
+        if not new_line.endswith("\n") and old_line.endswith("\n"):
+            new_line += "\n"
+        lines[target_idx] = new_line
+        new_content = "".join(lines)
+
+        if file_suffix.lower() in (".py", ".pyw") and "import os" not in new_content:
+            new_content = "import os\n" + new_content
+
+        diff = f"--- target\n+++ target\n- {old_line.strip()}\n+ {new_line.strip()}"
+        return new_content, diff
+
+    def _remediate_inline_secret(
+        self,
+        lines: List[str],
+        file_suffix: str,
+        clean_rule: str,
+        line_no: Optional[int],
+    ) -> Optional[Tuple[str, str]]:
+        """Match inline kwarg/assert/f-string/bare-string secrets when full-line assign_re does not match."""
+        kwarg_re = re.compile(
+            r"""(?:(?P<key_quote>['"])(?P<quoted_key>[A-Za-z_][A-Za-z0-9_-]*)(?P=key_quote)|(?P<bare_key>[A-Za-z_][A-Za-z0-9_]*))"""
+            r"""\s*(?P<op>==|:=|=|:)\s*"""
+            r"""(?P<lit>(?:[fFbBrRuU]{0,2})(?P<quote>['"`])(?P<val>[^'"`\n]+)(?P=quote))"""
+        )
+        inline_str_re = re.compile(
+            r"""(?P<lit>(?:[fFbBrRuU]{0,2})(?P<quote>['"`])(?P<val>[^'"`\n]{6,})(?P=quote))"""
+        )
+        lhs_assign_re = re.compile(
+            r"^\s*(?:(?:export\s+)?(?:const|let|var|final|val|static|private|public|protected|[A-Za-z0-9_<>\[\]]+)\s+)*"
+            r"(?P<var_name>[A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)"
+        )
+
+        candidate_indices: List[int]
+        if line_no and 1 <= line_no <= len(lines):
+            candidate_indices = [idx for idx in (line_no - 1, line_no - 2, line_no) if 0 <= idx < len(lines)]
+        else:
+            candidate_indices = list(range(len(lines)))
+
+        # 3a. Inline keyword-arg / dict-entry / assert-equality / commented-assignment match
+        for idx in candidate_indices:
+            line = lines[idx]
+            valid_matches = [
+                m for m in kwarg_re.finditer(line)
+                if not (m.group("quoted_key") and m.group("op") != ":")
+                and not self._is_already_env_lookup(line, m.start("lit"), m.group("val"))
+            ]
+            if not valid_matches:
+                continue
+            chosen: Optional[re.Match[str]] = None
+            for m in valid_matches:
+                key_name = m.group("quoted_key") or m.group("bare_key") or ""
+                if self._matches_rule_key(key_name, m.group("val"), clean_rule):
+                    chosen = m
+                    break
+            if chosen is None and line_no and idx == line_no - 1:
+                chosen = valid_matches[0]
+            if chosen is not None:
+                key_name = chosen.group("quoted_key") or chosen.group("bare_key") or clean_rule or "SECRET_VALUE"
+                env_expr = self.get_env_expression(key_name, file_suffix)
+                new_line = line[:chosen.start("lit")] + env_expr + line[chosen.end("lit"):]
+                return self._finalize_line_replacement(lines, idx, new_line, file_suffix)
+
+        # 3b. Bare inline string / f-string fallback
+        for idx in candidate_indices:
+            line = lines[idx]
+            valid_str_matches = [
+                m for m in inline_str_re.finditer(line)
+                if not self._is_already_env_lookup(line, m.start("lit"), m.group("val"))
+            ]
+            if not valid_str_matches:
+                continue
+            chosen_str: Optional[re.Match[str]] = None
+            for m in valid_str_matches:
+                val_lower = m.group("val").lower()
+                if (
+                    ("aws" in clean_rule and "akia" in val_lower)
+                    or ("slack" in clean_rule and ("slack.com" in val_lower or "xox" in val_lower))
+                    or any(prefix in val_lower for prefix in ("akia", "ghp_", "sk-", "xox", "bearer "))
+                ):
+                    chosen_str = m
+                    break
+            if chosen_str is None and line_no and idx == line_no - 1:
+                chosen_str = valid_str_matches[0]
+            if chosen_str is not None:
+                lhs = lhs_assign_re.match(line)
+                var_name = lhs.group("var_name") if lhs else (clean_rule or "SECRET_VALUE")
+                env_expr = self.get_env_expression(var_name, file_suffix)
+                new_line = line[:chosen_str.start("lit")] + env_expr + line[chosen_str.end("lit"):]
+                return self._finalize_line_replacement(lines, idx, new_line, file_suffix)
+
+        return None
 
     def plan_secret_remediation(
         self,
