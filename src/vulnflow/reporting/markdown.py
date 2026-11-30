@@ -24,6 +24,13 @@ def escape_markdown(value: object) -> str:
     return _MARKDOWN_META.sub(r"\\\1", text)
 
 
+def escape_code_span(value: object) -> str:
+    """Sanitize text for inline Markdown code spans without adding backslash escapes."""
+    text = str(value or "").replace("@", "@\u200b")
+    text = text.replace("\r", " ").replace("\n", " ")
+    return text.replace("`", "'")
+
+
 def _canonical(report: RunReport | VulnFlowState) -> RunReport:
     return report if isinstance(report, RunReport) else build_run_report(report)
 
@@ -51,7 +58,7 @@ def _approval_lines(snapshot: RunReport) -> list[str]:
             "",
             "**Batch approval command**",
             "",
-            f"```bash\nvulnflow approve --all --resume --repo {escape_markdown(snapshot.header.repository_name)}\n```",
+            f"```bash\nvulnflow approve --all --resume --repo {escape_code_span(snapshot.header.repository_name)}\n```",
             "",
         ])
 
@@ -101,11 +108,11 @@ def generate_markdown_report(
         "## Run Overview",
         "",
         f"> **{escape_markdown(header.outcome.replace('_', ' ').title())}** · "
-        f"{escape_markdown(header.repository_name)} · Run `{escape_markdown(header.run_id)}`",
+        f"{escape_markdown(header.repository_name)} · Run `{escape_code_span(header.run_id)}`",
         "",
         f"Mode `{header.execution_mode.value}` · Exit code `{header.exit_code}` · "
         f"Repository changes `{header.repo_changes.value}`"
-        + (f" · Reconcile `{escape_markdown(header.reconcile_outcome)}`" if header.reconcile_outcome else ""),
+        + (f" · Reconcile `{escape_code_span(header.reconcile_outcome)}`" if header.reconcile_outcome else ""),
         "",
         "[Technical evidence](technical-report.html) · [Run data](run-report.json)",
         "",
@@ -137,14 +144,21 @@ def generate_markdown_report(
         lines.append("")
         for patch in snapshot.applied_patches:
             diff_note = (
-                f" (`{escape_markdown(patch.file_path)}`)" if patch.file_path else ""
+                f" (`{escape_code_span(patch.file_path)}`)" if patch.file_path else ""
             )
             lines.append(
                 f"- **{escape_markdown(patch.target_package)}** — `{patch.status}`{diff_note}"
             )
             if patch.diff_snippet:
-                lines.extend(["  ```diff", patch.diff_snippet, "  ```"])
-        lines.append("")
+                safe_diff = (
+                    patch.diff_snippet.replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .replace("```", "`\u200b``")
+                    .strip("\n")
+                )
+                lines.extend(["", "```diff", safe_diff, "```", ""])
+        if lines[-1] != "":
+            lines.append("")
 
     lines.append("### What changed")
     lines.append("")
@@ -152,10 +166,29 @@ def generate_markdown_report(
         change for root in snapshot.root_causes for change in root.modified_files
     ]
     if changed:
+        aggregated_changes: dict[tuple[str, str], list[int | None]] = {}
         for change in changed:
+            key = (change.path, change.state.value)
+            if key not in aggregated_changes:
+                aggregated_changes[key] = [change.lines_added, change.lines_removed]
+            else:
+                prev_add, prev_rem = aggregated_changes[key]
+                aggregated_changes[key][0] = (
+                    (prev_add or 0) + change.lines_added
+                    if (prev_add is not None or change.lines_added is not None)
+                    and change.lines_added is not None
+                    else prev_add
+                )
+                aggregated_changes[key][1] = (
+                    (prev_rem or 0) + change.lines_removed
+                    if (prev_rem is not None or change.lines_removed is not None)
+                    and change.lines_removed is not None
+                    else prev_rem
+                )
+        for (path, state_val), (added, removed) in aggregated_changes.items():
             lines.append(
-                f"- `{escape_markdown(change.path)}` — `{change.state.value}`; "
-                f"+{_count(change.lines_added)} / -{_count(change.lines_removed)} lines."
+                f"- `{escape_code_span(path)}` — `{state_val}`; "
+                f"+{_count(added)} / -{_count(removed)} lines."
             )
     elif not snapshot.applied_patches:
         lines.append("- No repository file change has verified execution evidence.")
@@ -168,18 +201,18 @@ def generate_markdown_report(
             title = escape_markdown(pr.title or "Remediation Pull Request")
             url = pr.pr_url or "#"
             pkgs = (
-                f" — packages: `{escape_markdown(', '.join(pr.affected_packages))}`"
+                f" — packages: `{escape_code_span(', '.join(pr.affected_packages))}`"
                 if pr.affected_packages
                 else ""
             )
             commit = (
-                f"; commit: `{escape_markdown(pr.commit_sha[:8])}`"
+                f"; commit: `{escape_code_span(pr.commit_sha[:8])}`"
                 if pr.commit_sha
                 else ""
             )
             lines.append(f"- 🚀 **[{pr_label}: {title}]({url})**")
             lines.append(
-                f"  - Branch: `{escape_markdown(pr.branch)}`{commit}; status: `{pr.status}`{pkgs}."
+                f"  - Branch: `{escape_code_span(pr.branch)}`{commit}; status: `{pr.status}`{pkgs}."
             )
     else:
         in_progress = [
@@ -207,7 +240,7 @@ def generate_markdown_report(
             "",
             "### Root-cause remediation summaries",
             "",
-            f"- **Corporate policy compliance status**: `{escape_markdown(snapshot.policy_and_compliance.policy_status)}`.",
+            f"- **Corporate policy compliance status**: `{escape_code_span(snapshot.policy_and_compliance.policy_status)}`.",
             "",
         ]
     )
@@ -234,14 +267,14 @@ def generate_markdown_report(
                     "",
                     (
                         f"- Origin: `{root.origin.value}`; installed: "
-                        f"`{escape_markdown(root.installed_version or 'UNKNOWN')}`; target: "
-                        f"`{escape_markdown(root.target_version or 'UNKNOWN')}`."
+                        f"`{escape_code_span(root.installed_version or 'UNKNOWN')}`; target: "
+                        f"`{escape_code_span(root.target_version or 'UNKNOWN')}`."
                     ),
                     f"- Findings/CVEs: `{len(root.associated_finding_ids)}` / `{len(root.associated_cves)}`.",
                     f"- Recommended: {escape_markdown(root.recommended_change)}",
                     f"- Why selected: {escape_markdown(root.risk_reason)}",
-                    f"- Risk tier: `{escape_markdown(root.risk_tier)}`.",
-                    f"- Policy status: `{escape_markdown(snapshot.policy_and_compliance.policy_status)}`.",
+                    f"- Risk tier: `{escape_code_span(root.risk_tier)}`.",
+                    f"- Policy status: `{escape_code_span(snapshot.policy_and_compliance.policy_status)}`.",
                     *(
                         [f"- Remediation status: {escape_markdown(root.fix_status_note)}."]
                         if root.fix_status_note
@@ -265,8 +298,8 @@ def generate_markdown_report(
             )
             pr_link = f" ([PR]({camp.pr_url}))" if camp.pr_url else ""
             lines.append(
-                f"- 📦 **{escape_markdown(camp.title)}** (`{escape_markdown(camp.campaign_id)}`): "
-                f"`{camp.status}`{pr_link} — branch: `{escape_markdown(camp.branch)}`; "
+                f"- 📦 **{escape_markdown(camp.title)}** (`{escape_code_span(camp.campaign_id)}`): "
+                f"`{camp.status}`{pr_link} — branch: `{escape_code_span(camp.branch)}`; "
                 f"{camp.plans_count} plan(s), {cve_count} CVE(s). Packages: {pkg_preview}."
             )
     else:
@@ -305,11 +338,11 @@ def generate_markdown_report(
         [
             "## Technical Evidence Appendix",
             "",
-            f"- Input Scanner File SHA-256: `{escape_markdown(snapshot.provenance.input_scanner_file_sha256 or 'Live container/filesystem scan')}`",
-            f"- Audit Chain Head: `{escape_markdown(snapshot.provenance.audit_chain_head_hash or 'UNKNOWN')}`",
+            f"- Input Scanner File SHA-256: `{escape_code_span(snapshot.provenance.input_scanner_file_sha256 or 'Live container/filesystem scan')}`",
+            f"- Audit Chain Head: `{escape_code_span(snapshot.provenance.audit_chain_head_hash or 'UNKNOWN')}`",
             "",
             "### Associated Reports & Artifacts",
-            f"- 📋 **Executive Security Brief**: [{escape_markdown(html_name)}]({escape_markdown(html_name)})",
+            f"- 📋 **Executive Security Brief**: [{escape_code_span(html_name)}]({escape_code_span(html_name)})",
             "- 🔬 **Technical Remediation & Evidence Report**: [technical-report.html](technical-report.html)",
             "- 📊 **Machine-Readable Snapshot**: [run-report.json](run-report.json)",
             "",
@@ -318,9 +351,15 @@ def generate_markdown_report(
 
     rendered = "\n".join(lines)
     if len(rendered) > 8_000:
-        rendered = rendered[:7_700].rstrip() + (
+        head = rendered[:7_700]
+        if "\n" in head:
+            head = head.rsplit("\n", 1)[0]
+        head = head.rstrip()
+        if head.count("```") % 2 == 1:
+            head += "\n```"
+        rendered = head + (
             "\n\nReport truncated for review safety. See "
-            f"[{escape_markdown(html_name)}]({escape_markdown(html_name)}) for complete evidence.\n"
+            f"[{escape_code_span(html_name)}]({escape_code_span(html_name)}) for complete evidence.\n"
         )
     return rendered[:60_000]
 

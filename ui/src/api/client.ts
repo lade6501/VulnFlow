@@ -43,16 +43,10 @@ export async function fetchRuns(limit: number = 50): Promise<RunSummary[]> {
 }
 
 export async function fetchRunReport(runId: string): Promise<string> {
-  try {
-    const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/report`);
-    if (res.ok) {
-      const data = await res.json();
-      return data.report || '';
-    }
-  } catch (err) {
-    console.warn(`Failed to fetch report for run ${runId}`, err);
-  }
-  return '';
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/report`);
+  if (!res.ok) throw new Error(`Report request failed (${res.status})`);
+  const data = await res.json();
+  return typeof data.report === 'string' ? data.report : '';
 }
 
 export interface PendingApprovalItem {
@@ -192,13 +186,32 @@ export async function fetchMetrics(limit: number = 500): Promise<MetricsData> {
   return res.json();
 }
 
-export interface GraphData {
-  root_cause: { root_cause_package: string; dependency_chain: string[] };
-  blast_radius: { affected_services: string[] };
+export interface DependencyFinding {
+  id?: string;
+  type?: string;
+  package?: string;
+  location?: { dependency_path?: string[] };
 }
 
-export async function fetchGraphData(pkg: string, signal: AbortSignal): Promise<GraphData> {
-  const res = await fetch(`${API_BASE}/api/graph?package=${encodeURIComponent(pkg)}`, { signal });
-  if (!res.ok) throw new Error(`Graph request failed (${res.status})`);
-  return res.json();
+export interface RunDependencyEvidence {
+  findings?: DependencyFinding[];
+  deduped_findings?: DependencyFinding[];
+  root_cause_groups?: Array<{
+    root_cause_id: string;
+    root_cause_package: string;
+    dependency_chain?: string[];
+    findings?: DependencyFinding[];
+  }>;
+  plans?: Array<{ id: string; root_cause_id: string }>;
+  audit_events?: Array<{
+    event_type: string;
+    payload?: { plan_id?: string; affected_services?: number; affected_repositories?: number };
+  }>;
+}
+
+export async function fetchRunDependencyEvidence(runId: string, signal: AbortSignal): Promise<RunDependencyEvidence> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}`, { signal });
+  if (!res.ok) throw new Error(`Run details request failed (${res.status})`);
+  const run = await res.json();
+  return run.evidence_snapshot ?? {};
 }
