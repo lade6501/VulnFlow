@@ -8,7 +8,7 @@ from the uploaded PowerPoint (media_1795518551708_364e1e52.pptx), including:
 - Dual theme engine: Dark Obsidian (default) and Light Titanium.
 - Perfect audio & visual synchronization:
   * A slide NEVER advances until ALL content builds have been fully revealed
-    AND audio speech has completed, followed by a comfortable 2.5s reading pause.
+    AND audio speech has completed, followed by a comfortable 1.5s reading pause.
   * Spreads builds dynamically across speech duration so each point pops in on cue.
   * Row-by-row builds for Slide 10 task table.
 - Web Audio API sound engine (synthesized whooshes, clicks, and pops).
@@ -180,6 +180,7 @@ html = f"""<!DOCTYPE html>
       font-weight: 800;
       font-size: 16px;
       letter-spacing: -0.4px;
+      white-space: nowrap;
     }}
 
     .briefing-tag {{
@@ -192,6 +193,7 @@ html = f"""<!DOCTYPE html>
       color: var(--emerald);
       padding: 3px 8px;
       border-radius: 5px;
+      white-space: nowrap;
     }}
 
     .header-controls {{
@@ -201,7 +203,7 @@ html = f"""<!DOCTYPE html>
     }}
 
     .btn {{
-      padding: 6px 12px;
+      padding: 6px 11px;
       border-radius: 7px;
       font-size: 12.5px;
       font-weight: 600;
@@ -209,6 +211,7 @@ html = f"""<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
       transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
       border: 1px solid var(--border-subtle);
       background: var(--bg-card);
@@ -627,7 +630,7 @@ html = f"""<!DOCTYPE html>
       </button>
 
       <!-- Voice Selector -->
-      <select id="voice-select" class="btn" style="padding: 5px 8px; font-size: 11.5px; max-width: 145px;" title="Select Narrator Voice">
+      <select id="voice-select" class="btn" style="padding: 5px 8px; font-size: 11.5px; max-width: 125px;" title="Select Narrator Voice">
         <option value="">Default Voice</option>
       </select>
 
@@ -665,7 +668,7 @@ html = f"""<!DOCTYPE html>
           <div style="font-size: 13.5px; font-weight: 800; letter-spacing: 2px; color: var(--emerald); text-transform: uppercase; margin-bottom: 12px;">
             ENTERPRISE ARCHITECTURE BRIEFING
           </div>
-          <h1 style="font-size: 56px; font-weight: 800; letter-spacing: -1.2px; line-height: 1.1; margin-bottom: 14px; background: linear-gradient(135deg, #fff 40%, var(--emerald)); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
+          <h1 style="font-size: 56px; font-weight: 800; letter-spacing: -1.2px; line-height: 1.1; margin-bottom: 14px; background: linear-gradient(135deg, var(--text-main) 40%, var(--emerald)); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
             VulnFlow AI
           </h1>
           <p style="font-size: 20px; color: var(--text-muted); font-weight: 500; line-height: 1.5; margin-bottom: 40px; max-width: 760px;">
@@ -1104,7 +1107,7 @@ html = f"""<!DOCTYPE html>
            SLIDE 7: AGENTIC AI (EXACT 3x2 GRID + PNG ICONS)
            ========================================================= -->
       <section class="slide" id="slide-7" data-duration="24"
-               data-narration="Agentic AI in VulnFlow uses specialized agents with bounded roles: triage, root-cause, planner, self-correcting fixer, verifier, and secrets and expiry agents. Each agent has a single responsibility and isolated tools, operating under strict policy limits with zero hallucinated authority.">
+               data-narration="Agentic AI in VulnFlow uses specialized agents with bounded roles: triage, root-cause, planner, self-correcting fixer, verifier, and secrets and expiry agents. Each agent has a single responsibility and isolated tools, operating under strict policy limits.">
         <div class="slide-header">
           <h2 class="slide-title">Agentic AI: specialized agents, bounded roles</h2>
           <p class="slide-subtitle">Each agent has one job, its own tools, and a hard limit on what it can decide.</p>
@@ -1681,7 +1684,7 @@ html = f"""<!DOCTYPE html>
           <div style="font-size: 13.5px; font-weight: 800; letter-spacing: 2px; color: var(--emerald); text-transform: uppercase; margin-bottom: 12px;">
             ENTERPRISE ARCHITECTURE BRIEFING
           </div>
-          <h1 style="font-size: 58px; font-weight: 800; letter-spacing: -1.2px; line-height: 1.1; margin-bottom: 14px; background: linear-gradient(135deg, #fff 40%, var(--emerald)); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
+          <h1 style="font-size: 58px; font-weight: 800; letter-spacing: -1.2px; line-height: 1.1; margin-bottom: 14px; background: linear-gradient(135deg, var(--text-main) 40%, var(--emerald)); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">
             Thank You
           </h1>
           <p style="font-size: 19px; color: var(--text-muted); font-weight: 500; line-height: 1.5; margin-bottom: 34px; max-width: 780px;">
@@ -2207,7 +2210,7 @@ html = f"""<!DOCTYPE html>
         // CRITICAL: Slide advances ONLY when BOTH speech has finished AND all content builds are shown!
         if (this.speechFinished && this.allBuildsRevealed) {{
           this.isAdvancing = true;
-          this.stepCounter.textContent = `All shown • Holding 2.5s`;
+          this.stepCounter.textContent = `All shown • Holding 1.5s`;
           // Comfort hold pause so viewer can absorb the complete slide
           const advanceTimer = setTimeout(() => {{
             if (this.isVideoMode) {{
@@ -2218,7 +2221,7 @@ html = f"""<!DOCTYPE html>
                 this.toggleVideoMode(false);
               }}
             }}
-          }}, 2500);
+          }}, 1500);
           this.activeTimers.push(advanceTimer);
         }} else if (this.speechFinished && !this.allBuildsRevealed) {{
           // Audio finished early, but some builds are still pending!
