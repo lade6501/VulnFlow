@@ -1690,9 +1690,25 @@ html_template = """<!DOCTYPE html>
       if (!voices.length && 'speechSynthesis' in window) {
         voices = window.speechSynthesis.getVoices();
       }
-      return voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Premium') || v.name.includes('Samantha') || v.name.includes('Daniel') || v.name.includes('Google'))) ||
-             voices.find(v => v.lang.startsWith('en')) ||
-             voices[0];
+      const enVoices = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
+      const pool = enVoices.length ? enVoices : voices;
+      const preferredNames = [
+        'Samantha (Enhanced)', 'Ava (Premium)', 'Zoe (Enhanced)',
+        'Aria', 'Jenny', 'Sonia', 'Libby', 'Emma', 'Michelle', 'Ana', 'Natasha', 'Clara',
+        'Google US English', 'Google UK English Female',
+        'Samantha', 'Karen', 'Victoria', 'Tessa', 'Moira', 'Fiona',
+        'Serena', 'Kate', 'Nicky', 'Allison', 'Ava', 'Susan', 'Zoe', 'Stephanie',
+        'Shelley', 'Sandy', 'Kathy', 'Microsoft Zira', 'Zira'
+      ];
+      for (const name of preferredNames) {
+        const match = pool.find(v => v.name && v.name.includes(name));
+        if (match) return match;
+      }
+      const femaleLabel = pool.find(v => v.name && /female|woman/i.test(v.name));
+      if (femaleLabel) return femaleLabel;
+      const maleNames = /daniel|alex|aaron|albert|arthur|fred|ralph|reed|rocko|eddy|junior|grandpa|guy|ryan|christopher|eric|steffan|david|mark|george|rishi|gordon|oliver|lee|thomas|male/i;
+      const nonMale = pool.find(v => v.name && !maleNames.test(v.name));
+      return nonMale || pool[0];
     }
 
     if ('speechSynthesis' in window) {

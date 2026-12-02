@@ -1551,21 +1551,46 @@
     window.activeUtterance = null;
     let voiceFallbackTimer = null;
 
+    function pickPreferredFemaleVoice(voiceList) {
+      if (!voiceList || !voiceList.length) return null;
+      const enVoices = voiceList.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
+      const pool = enVoices.length ? enVoices : voiceList;
+      const preferredNames = [
+        'Samantha (Enhanced)', 'Ava (Premium)', 'Zoe (Enhanced)',
+        'Aria', 'Jenny', 'Sonia', 'Libby', 'Emma', 'Michelle', 'Ana', 'Natasha', 'Clara',
+        'Google US English', 'Google UK English Female',
+        'Samantha', 'Karen', 'Victoria', 'Tessa', 'Moira', 'Fiona',
+        'Serena', 'Kate', 'Nicky', 'Allison', 'Ava', 'Susan', 'Zoe', 'Stephanie',
+        'Shelley', 'Sandy', 'Kathy', 'Microsoft Zira', 'Zira'
+      ];
+      for (const name of preferredNames) {
+        const match = pool.find(v => v.name && v.name.includes(name));
+        if (match) return match;
+      }
+      const femaleLabel = pool.find(v => v.name && /female|woman/i.test(v.name));
+      if (femaleLabel) return femaleLabel;
+      const maleNames = /daniel|alex|aaron|albert|arthur|fred|ralph|reed|rocko|eddy|junior|grandpa|guy|ryan|christopher|eric|steffan|david|mark|george|rishi|gordon|oliver|lee|thomas|male/i;
+      const nonMale = pool.find(v => v.name && !maleNames.test(v.name));
+      return nonMale || pool[0] || null;
+    }
+
     function populateVoices() {
       if (!('speechSynthesis' in window)) return;
       voices = window.speechSynthesis.getVoices();
       const select = document.getElementById('voiceSelect');
       if (!select) return;
 
+      const prevValue = select.value;
       select.innerHTML = '';
-      const eng = voices.filter(v => v.lang.startsWith('en'));
+      const eng = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
       const list = eng.length > 0 ? eng : voices;
+      const preferred = (prevValue && list.find(v => v.name === prevValue)) || pickPreferredFemaleVoice(list);
 
       list.forEach(v => {
         const opt = document.createElement('option');
         opt.value = v.name;
         opt.textContent = `${v.name} (${v.lang})`;
-        if (v.name.includes('Samantha') || v.name.includes('Google US') || v.name.includes('Daniel') || v.default) {
+        if (preferred && v.name === preferred.name) {
           opt.selected = true;
         }
         select.appendChild(opt);
@@ -1593,11 +1618,12 @@
         window.activeUtterance = utterance;
 
         const select = document.getElementById('voiceSelect');
+        if (!voices.length) voices = window.speechSynthesis.getVoices();
         if (select && select.value) {
           const found = voices.find(v => v.name === select.value);
           if (found) utterance.voice = found;
         } else {
-          const preferred = voices.find(v => v.name.includes('Samantha') || v.name.includes('Karen') || v.name.includes('Daniel') || v.lang === 'en-US');
+          const preferred = pickPreferredFemaleVoice(voices);
           if (preferred) utterance.voice = preferred;
         }
 

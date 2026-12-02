@@ -588,6 +588,11 @@
         <span id="btn-audio-text">Voice: ON</span>
       </button>
 
+      <!-- Voice Selector -->
+      <select id="voice-select" class="btn" style="padding: 5px 8px; font-size: 11.5px; max-width: 145px;" title="Select Narrator Voice">
+        <option value="">Default Voice</option>
+      </select>
+
       <!-- Theme Toggle -->
       <button id="btn-theme" class="btn" title="Toggle Light/Dark Theme (T)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-2.98 0-5.4-2.42-5.4-5.4 0-1.81.89-3.42 2.26-4.4-.44-.06-.9-.1-1.36-.1z"/></svg>
@@ -1791,17 +1796,68 @@
       constructor() {
         this.synth = window.speechSynthesis;
         this.voice = null;
+        this.manualVoiceName = null;
         this.enabled = true;
         this.isSpeaking = false;
         this.initVoices();
+      }
+
+      pickPreferredFemaleVoice(voices) {
+        if (!voices || !voices.length) return null;
+        const enVoices = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
+        const pool = enVoices.length ? enVoices : voices;
+
+        const preferredNames = [
+          'Samantha (Enhanced)', 'Ava (Premium)', 'Zoe (Enhanced)',
+          'Aria', 'Jenny', 'Sonia', 'Libby', 'Emma', 'Michelle', 'Ana', 'Natasha', 'Clara',
+          'Google US English', 'Google UK English Female',
+          'Samantha', 'Karen', 'Victoria', 'Tessa', 'Moira', 'Fiona',
+          'Serena', 'Kate', 'Nicky', 'Allison', 'Ava', 'Susan', 'Zoe', 'Stephanie',
+          'Shelley', 'Sandy', 'Kathy', 'Microsoft Zira', 'Zira'
+        ];
+
+        for (const name of preferredNames) {
+          const match = pool.find(v => v.name && v.name.includes(name));
+          if (match) return match;
+        }
+
+        const femaleLabel = pool.find(v => v.name && /female|woman/i.test(v.name));
+        if (femaleLabel) return femaleLabel;
+
+        const maleNames = /daniel|alex|aaron|albert|arthur|fred|ralph|reed|rocko|eddy|junior|grandpa|guy|ryan|christopher|eric|steffan|david|mark|george|rishi|gordon|oliver|lee|thomas|male/i;
+        const nonMale = pool.find(v => v.name && !maleNames.test(v.name));
+        return nonMale || pool[0] || null;
       }
 
       initVoices() {
         if (!this.synth) return;
         const update = () => {
           const voices = this.synth.getVoices();
-          this.voice = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Siri') || v.name.includes('Daniel') || v.name.includes('Alex'))) ||
-                       voices.find(v => v.lang.startsWith('en')) || null;
+          if (!voices.length) return;
+
+          if (this.manualVoiceName) {
+            const manual = voices.find(v => v.name === this.manualVoiceName);
+            if (manual) this.voice = manual;
+          }
+          if (!this.voice || !this.manualVoiceName) {
+            this.voice = this.pickPreferredFemaleVoice(voices);
+          }
+
+          const select = document.getElementById('voice-select');
+          if (select) {
+            const enVoices = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
+            const list = enVoices.length ? enVoices : voices;
+            select.innerHTML = '';
+            list.forEach(v => {
+              const opt = document.createElement('option');
+              opt.value = v.name;
+              opt.textContent = `${v.name} (${v.lang})`;
+              if (this.voice && v.name === this.voice.name) {
+                opt.selected = true;
+              }
+              select.appendChild(opt);
+            });
+          }
         };
         update();
         if (this.synth.onvoiceschanged !== undefined) {
@@ -1809,10 +1865,23 @@
         }
       }
 
+      setVoiceByName(name) {
+        if (!this.synth) return;
+        const voices = this.synth.getVoices();
+        const found = voices.find(v => v.name === name);
+        if (found) {
+          this.manualVoiceName = name;
+          this.voice = found;
+        }
+      }
+
       speak(text, onEnd) {
         if (!this.synth || !this.enabled) {
           if (onEnd) onEnd();
           return;
+        }
+        if (!this.voice) {
+          this.voice = this.pickPreferredFemaleVoice(this.synth.getVoices());
         }
         this.stop();
         const utter = new SpeechSynthesisUtterance(text);
@@ -1959,6 +2028,17 @@
         this.slideSelect.addEventListener('change', (e) => {
           this.goToSlide(parseInt(e.target.value));
         });
+
+        // Voice Selector Dropdown
+        const voiceSelect = document.getElementById('voice-select');
+        if (voiceSelect) {
+          voiceSelect.addEventListener('change', (e) => {
+            this.voiceover.setVoiceByName(e.target.value);
+            if (this.voiceover.enabled && (this.voiceover.isSpeaking || this.isVideoMode)) {
+              this.goToSlide(this.currentIndex);
+            }
+          });
+        }
 
         // Header Buttons
         this.btnVideo.addEventListener('click', () => this.toggleVideoMode());
