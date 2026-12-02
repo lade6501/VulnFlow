@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from vulnflow.contracts.report import RunReport
+from vulnflow.contracts.report import RootCauseReport, RunReport
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.reporting.builder import build_run_report
 
@@ -64,18 +64,33 @@ def _label(value: object) -> str:
     return label[:1].upper() + label[1:]
 
 
+def _tone(value: object, tone: str | None = None) -> str:
+    if tone is not None:
+        return tone
+    code = str(value).lower()
+    if code in {"auto", "approved", "completed", "executed", "opened", "verified"}:
+        return "auto"
+    if code in {"high", "pending", "pending_approval", "review", "simulated", "pr_open"}:
+        return "review"
+    if code in {"blocked", "blocked_policy", "critical", "error", "failed", "failed_verification", "rejected"}:
+        return "secret"
+    return "neutral"
+
+
 def _badge(value: object, tone: str | None = None) -> str:
-    if tone is None:
-        code = str(value).lower()
-        if code in {"auto", "approved", "completed", "executed", "opened", "verified"}:
-            tone = "auto"
-        elif code in {"high", "pending", "pending_approval", "review", "simulated"}:
-            tone = "review"
-        elif code in {"blocked", "blocked_policy", "critical", "error", "failed", "failed_verification", "rejected"}:
-            tone = "secret"
-        else:
-            tone = "neutral"
-    return f'<span class="badge badge-{tone}">{_escape(_label(value))}</span>'
+    resolved = _tone(value, tone)
+    return f'<span class="badge badge-{resolved}">{_escape(_label(value))}</span>'
+
+
+def _status_label(value: object, tone: str | None = None) -> str:
+    resolved = _tone(value, tone)
+    text = _label(value)
+    wrap_cls = " status-wrap" if len(text) > 28 else ""
+    return (
+        f'<span class="status-label status-{resolved}{wrap_cls}">'
+        f'<span class="status-dot" aria-hidden="true"></span>'
+        f'{_escape(text)}</span>'
+    )
 
 
 def _section(anchor: str, title: str, icon: str, body: str, css_class: str = "") -> str:
@@ -325,7 +340,7 @@ def _actions_section(report: RunReport) -> str:
     rows = "".join(
         f"<tr><td>{_badge(item.priority)}</td><td>{_escape(_label(item.action_type))}</td>"
         f"<td>{_escape(item.description)}</td><td>{_escape(_label(item.required_actor))}</td>"
-        f"<td>{_badge(item.completion_status.value)}</td></tr>"
+        f"<td>{_status_label(item.completion_status.value)}</td></tr>"
         for item in report.action_required
     )
     table = _table(
@@ -342,7 +357,7 @@ def _patch_section(report: RunReport) -> str:
         return ""
     rows = "".join(
         f"<tr><td><strong>{_escape(p.target_package)}</strong></td><td><code>{_escape(p.file_path)}</code></td>"
-        f"<td>{_badge(p.status)}</td><td>+{_count(p.lines_added)} / -{_count(p.lines_removed)}</td></tr>"
+        f"<td>{_status_label(p.status)}</td><td>+{_count(p.lines_added)} / -{_count(p.lines_removed)}</td></tr>"
         for p in report.applied_patches
     )
     return _section(
@@ -357,7 +372,7 @@ def _prs_section(report: RunReport) -> str:
     rows = "".join(
         f"<tr><td>#{pr.pr_number or 'N/A'}</td><td>{_external_link(pr.pr_url, pr.title or 'Remediation PR')}</td>"
         f"<td><code>{_escape(pr.branch)}</code></td><td>{_escape(', '.join(pr.affected_packages))}</td>"
-        f"<td>{_badge(pr.status)}</td></tr>"
+        f"<td>{_status_label(pr.status)}</td></tr>"
         for pr in report.pull_requests
     )
     return _section(
@@ -386,7 +401,7 @@ def _campaigns_section(report: RunReport) -> str:
         return ""
     rows = "".join(
         f"<tr><td><code>{_escape(c.campaign_id)}</code></td><td>{_escape(c.title)}</td>"
-        f"<td><code>{_escape(c.branch)}</code></td><td>{c.plans_count}</td><td>{_badge(c.status)}</td></tr>"
+        f"<td><code>{_escape(c.branch)}</code></td><td>{c.plans_count}</td><td>{_status_label(c.status)}</td></tr>"
         for c in report.remediation_campaigns
     )
     return _section(
@@ -414,9 +429,11 @@ def _exposure_section(report: RunReport) -> str:
     if not report.secrets_exposure:
         return ""
     rows = "".join(
-        f"<tr><td>{_badge(item.secret_type, 'secret')}</td><td><code>{_escape(item.file_path)}</code></td>"
-        f"<td>{_escape(item.line_number)}</td><td>{_escape(item.action_required)}</td>"
-        f"<td>{_badge(item.status)}</td></tr>"
+        f"<tr><td><span class=\"exposure-type\">{_escape(_label(item.secret_type))}</span></td>"
+        f"<td><code class=\"col-file\">{_escape(item.file_path)}</code></td>"
+        f"<td><span class=\"nowrap\">{_escape(item.line_number)}</span></td>"
+        f"<td>{_escape(item.action_required)}</td>"
+        f"<td>{_status_label(item.status)}</td></tr>"
         for item in report.secrets_exposure
     )
     table = _table(
@@ -433,27 +450,81 @@ def _exposure_section(report: RunReport) -> str:
     )
 
 
-def _decisions_section(report: RunReport) -> str:
-    if not report.strategic_decisions:
-        return ""
-    cards = []
-    for decision in report.strategic_decisions:
-        category = _label(decision.category)
-        tone = "secret" if "secret" in decision.category.lower() else "neutral"
-        body = (
-            '<dl class="decision-grid">'
-            f'<dt>Finding</dt><dd class="evidence-text">{_escape(decision.finding)}</dd>'
-            f'<dt>Impact</dt><dd class="evidence-text">{_escape(decision.impact)}</dd>'
-            f'<dt>Recommendation</dt><dd class="evidence-text">{_escape(decision.recommendation)}</dd>'
-            f"<dt>Action taken</dt><dd>{_escape(decision.action_taken)}</dd>"
-            f"<dt>Human decision</dt><dd>{_escape(decision.human_decision)}</dd>"
-            f'<dt>Evidence</dt><dd class="evidence-text">{_escape(decision.evidence_summary)}</dd></dl>'
+def _render_root_summary_card(root: RootCauseReport) -> str:
+    version_text = f"{root.installed_version or 'UNKNOWN'} → {root.target_version or 'UNKNOWN'}"
+    cves_count = len(root.associated_cves)
+    findings_count = len(root.associated_finding_ids)
+    insights_html = ""
+    if root.insights:
+        items = "".join(
+            f"<li><strong>{_escape(_label(ins.category))}:</strong> "
+            f"{_escape(ins.text)}</li>"
+            for ins in root.insights
         )
-        cards.append(_accordion(
-            decision.title, body,
-            meta=f'<span class="accordion-tools">{_badge(category, tone)}</span>',
-        ))
-    return _section("decisions", "Top Strategic AI Decisions & Risk Governance", "shield", "".join(cards))
+        insights_html = f'<dt>AI investigations</dt><dd><ul class="ai-insights-list">{items}</ul></dd>'
+    status_html = (
+        f"<dt>Status</dt><dd>{_escape(root.fix_status_note)}</dd>"
+        if root.fix_status_note
+        else ""
+    )
+    return (
+        '<article class="decision-card">'
+        '<div class="decision-card-head">'
+        f"<h4>{_escape(root.package)}</h4>"
+        '<div class="decision-card-meta">'
+        f"<code>{_escape(version_text)}</code>"
+        f"<span>{findings_count} finding(s) · {cves_count} CVE(s)</span>"
+        f"{_badge(root.risk_tier)}</div></div>"
+        '<dl class="decision-grid">'
+        f"<dt>Origin</dt><dd>{_escape(_label(root.origin.value))}</dd>"
+        f'<dt>Recommended</dt><dd class="evidence-text">{_escape(root.recommended_change)}</dd>'
+        f'<dt>Why selected</dt><dd class="evidence-text">{_escape(root.risk_reason)}</dd>'
+        f'<dt>Impact</dt><dd class="evidence-text">{_escape(root.impact_explanation)}</dd>'
+        f"{status_html}{insights_html}</dl></article>"
+    )
+
+
+def _decisions_section(report: RunReport) -> str:
+    if not report.strategic_decisions and not report.root_causes:
+        return ""
+
+    parts: list[str] = [
+        '<div class="ai-summary-bar">'
+        '<span><strong>Corporate policy compliance status:</strong> '
+        f"{_badge(report.policy_and_compliance.policy_status)}</span>"
+        '<span class="muted">For per-package call stacks, advisory validation logs, and sandbox diffs, '
+        'see <a href="technical-report.html">technical-report.html</a>.</span></div>'
+    ]
+
+    if report.strategic_decisions:
+        parts.append("<h3>Top Strategic AI Decisions &amp; Risk Governance</h3>")
+        for decision in report.strategic_decisions:
+            category = _label(decision.category)
+            tone = "secret" if "secret" in decision.category.lower() else "neutral"
+            parts.append(
+                '<article class="decision-card">'
+                '<div class="decision-card-head">'
+                f"<h4>{_escape(decision.title)}</h4>"
+                f"{_badge(category, tone)}</div>"
+                '<dl class="decision-grid">'
+                f'<dt>Finding</dt><dd class="evidence-text">{_escape(decision.finding)}</dd>'
+                f'<dt>Why it matters</dt><dd class="evidence-text">{_escape(decision.impact)}</dd>'
+                f'<dt>AI recommendation</dt><dd class="evidence-text">{_escape(decision.recommendation)}</dd>'
+                f"<dt>Action taken</dt><dd>{_escape(decision.action_taken)}</dd>"
+                f"<dt>Human decision</dt><dd>{_escape(decision.human_decision)}</dd>"
+                f'<dt>Evidence</dt><dd class="evidence-text">{_escape(decision.evidence_summary)}</dd></dl></article>'
+            )
+
+    if report.root_causes:
+        parts.append("<h3>Root-cause remediation summaries</h3>")
+        visible_roots = report.root_causes[:5]
+        extra_roots = report.root_causes[5:]
+        parts.extend(_render_root_summary_card(root) for root in visible_roots)
+        if extra_roots:
+            extra_body = "".join(_render_root_summary_card(root) for root in extra_roots)
+            parts.append(_accordion(f"View {len(extra_roots)} more root-cause summaries", extra_body))
+
+    return _section("decisions", "AI Investigations and Decisions", "shield", "".join(parts))
 
 
 def generate_executive_html_report(report: RunReport | VulnFlowState) -> str:
@@ -463,6 +534,8 @@ def generate_executive_html_report(report: RunReport | VulnFlowState) -> str:
     links = [("summary", "Summary"), ("actions", "Actions"), ("verification", "Verification")]
     if snapshot.approval_groups:
         links.insert(2, ("approvals", "Approvals"))
+    if snapshot.strategic_decisions or snapshot.root_causes:
+        links.append(("decisions", "AI Investigations"))
     if snapshot.secrets_exposure:
         links.append(("credential-exposure", "Credentials"))
     return _render_page(

@@ -169,7 +169,7 @@ def test_renderer_golden_hashes() -> None:
         == "2b1e83aba2a96411b5eb517a303cf577b1b57d0cbd643965ff85170f034e8d31"
     )
     assert (
-        html_hash == "c1eee330fbfd945d5218678e0fd651bd151311c894170f1231c3e6530e6c963a"
+        html_hash == "3edd7d9ae2399eaa0d1fcdcfe84cfe3854fe47fdc1216c3afe4de87ad7788010"
     )
 
 
@@ -698,10 +698,13 @@ def test_executive_and_technical_report_split(tmp_path: Path) -> None:
     exec_html = generate_executive_html_report(report)
     tech_html = generate_technical_html_report(report)
 
-    # Executive report has executive title, strategic decisions, and banner to technical report
+    # Executive report has executive title, AI investigations/decisions, and banner to technical report
     assert "Executive Security Intelligence Report" in exec_html
     assert "Open Technical Remediation Report" in exec_html
+    assert "AI Investigations and Decisions" in exec_html
     assert "Top Strategic AI Decisions" in exec_html
+    assert "Root-cause remediation summaries" in exec_html
+    assert "AI investigations" in exec_html
     assert '<details class="root-accordion">' not in exec_html
     assert "<details>" in exec_html
 
@@ -798,6 +801,11 @@ def test_unchanged_secret_plan_with_open_pr_and_vuln_keyword_filtering() -> None
     assert report.secrets_exposure[0].finding_id == "FND-SEC-02"
     assert report.secrets_exposure[0].status == "pr_open"
     assert "PR #6" in report.secrets_exposure[0].action_required
+    exec_html = generate_html_report(report)
+    assert '<span class="exposure-type">Api-key</span>' in exec_html
+    assert '<span class="status-label status-review"><span class="status-dot" aria-hidden="true"></span>Pr open</span>' in exec_html
+    assert '<span class="badge badge-secret">Api-key</span>' not in exec_html
+    assert '<span class="badge badge-review">Pr open</span>' not in exec_html
     assert report.root_causes[0].reconcile_outcome == "unchanged"
     assert report.root_causes[0].pr_number == 6
     sec_campaign = next(
