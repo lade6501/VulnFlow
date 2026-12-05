@@ -764,6 +764,63 @@ class SupabaseStore:
             },
         )
 
+    def check_approver(
+        self,
+        *,
+        email: str,
+        approver_group: str = "security",
+        repo_path: str | None = None,
+    ) -> bool | None:
+        """Check DB approver directory; returns None when org has no DB approvers configured."""
+        result = self._rpc(
+            "vulnflow_check_approver",
+            {
+                "p_organization_slug": self._org_slug(repo_path, allow_explicit=bool(repo_path)),
+                "p_email": email.strip().lower(),
+                "p_approver_group": (approver_group or "security").strip().lower(),
+            },
+        )
+        if not isinstance(result, dict):
+            return None
+        if not result.get("configured", False):
+            return None
+        return bool(result.get("authorized", False))
+
+    def is_email_token_consumed(self, jti: str) -> bool:
+        """Check whether an email approval token JTI has already been consumed in Supabase."""
+        if not jti:
+            return False
+        result = self._rpc(
+            "vulnflow_is_email_token_consumed",
+            {"p_jti": jti},
+        )
+        return bool(result)
+
+    def consume_email_token(
+        self,
+        *,
+        jti: str,
+        exp: int,
+        run_id: str | None = None,
+        consumed_by_email: str | None = None,
+    ) -> bool:
+        """Atomically mark an email token JTI consumed; returns False if already used."""
+        if not jti:
+            return False
+        expires_iso = datetime.fromtimestamp(exp, tz=UTC).isoformat()
+        result = self._rpc(
+            "vulnflow_consume_email_token",
+            {
+                "p_jti": jti,
+                "p_run_id": run_id,
+                "p_expires_at": expires_iso,
+                "p_consumed_by_email": consumed_by_email,
+            },
+        )
+        if isinstance(result, dict):
+            return bool(result.get("consumed", False))
+        return False
+
 
 def should_raise(store: SupabaseStore) -> bool:
     """Whether a remote persistence failure must stop the workflow."""

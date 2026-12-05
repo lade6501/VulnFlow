@@ -1,0 +1,15 @@
+<!--
+api/templates/sso_otp_verify.html
+6-digit Supabase Auth OTP verification form for email-based approver sign-in.
+-->
+{{NOTICE_HTML}}
+{{ERROR_HTML}}
+<p class='lead'>Enter the 6-digit verification code sent to your corporate email via Supabase Auth.</p>
+<form method='POST' action='/api/auth/otp/verify'>
+  <input type='hidden' name='next' value='{{NEXT_PATH}}'>
+  <label class='field-label'>Corporate Email</label>
+  <input type='email' name='email' required value='{{EMAIL}}' class='field-input'>
+  <label class='field-label'>Verification Code</label>
+  <input type='text' name='code' inputmode='numeric' autocomplete='one-time-code' required placeholder='123456' class='field-input' style='font-size:14px;letter-spacing:0.15em;'>
+  <button type='submit' class='btn btn-dark'>Verify &amp; Continue</button>
+</form>

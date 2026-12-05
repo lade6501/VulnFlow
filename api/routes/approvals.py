@@ -5,14 +5,23 @@ API endpoints for listing and submitting human approval or rejection of plans.
 
 from __future__ import annotations
 
-import html
 import json
 import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
+from api.routes.auth import auth_login_url
+from api.routes.html_views import (
+    render_action_page,
+    render_approval_confirmation_page,
+    render_approval_result_page,
+    render_sso_otp_gate_page,
+    render_sso_redirect_gate_page,
+    render_status_paragraph,
+)
 from api.security import ApiSecurityError, validate_repo_path
 from vulnflow.contracts.approval import (
     ApprovalDecisionResponse,
@@ -27,7 +36,14 @@ from vulnflow.core.approval_tokens import (
     mark_token_consumed,
     verify_email_action_token,
 )
+from vulnflow.core.sso_auth import (
+    AuthenticatedUser,
+    SSOConfig,
+    authorize_approver,
+    resolve_authenticated_user,
+)
 from vulnflow.mcp_servers.external import github_mcp_bridge
+from vulnflow.observability.audit_log import audit_logger
 from vulnflow.orchestrator.approval import global_approval_gate, load_run_state
 from vulnflow.orchestrator.graph import run_workflow
 from vulnflow.reporting.markdown import write_markdown_report
@@ -630,117 +646,165 @@ def submit_batch_approval(
     }
 
 
-def _wrap_action_page(title: str, body_html: str) -> str:
-    return (
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1.0'>"
-        f"<title>{html.escape(title)}</title></head>"
-        "<body style='margin:0;padding:32px 16px;background:#f1f5f9;"
-        "font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0f172a;'>"
-        "<div style='max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #cbd5e1;"
-        "border-radius:10px;overflow:hidden;box-shadow:0 2px 8px rgba(15,23,42,0.06);'>"
-        "<div style='background:#0f172a;padding:18px 24px;color:#ffffff;'>"
-        "<div style='font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#38bdf8;font-weight:700;'>"
-        "VulnFlow Control Plane</div>"
-        f"<h1 style='margin:4px 0 0 0;font-size:18px;'>{html.escape(title)}</h1>"
-        "</div>"
-        f"<div style='padding:22px 24px;'>{body_html}</div>"
-        "</div></body></html>"
+def _wrap_action_page(title: str, message: str, *, tone: str = "muted") -> str:
+    return render_action_page(title, render_status_paragraph(message, tone=tone))
+
+
+def _db_approver_checker(repo_path: str) -> Any:
+    """Return a DB approver lookup closure when Supabase is configured, else None."""
+    store = SupabaseStore.from_env()
+    if not store:
+        return None
+
+    def _check(email: str, group: str) -> Optional[bool]:
+        try:
+            return store.check_approver(
+                email=email,
+                approver_group=group,
+                repo_path=repo_path,
+            )
+        except SupabaseStoreError as exc:
+            logger.warning("Could not query Supabase approver directory: %s", exc)
+            return None
+
+    return _check
+
+
+def _is_email_token_used(jti: str, repo_path: str) -> bool:
+    if not jti:
+        return False
+    store = SupabaseStore.from_env()
+    if store:
+        try:
+            if store.is_email_token_consumed(jti):
+                return True
+        except SupabaseStoreError as exc:
+            logger.warning("Could not check Supabase consumed token ledger: %s", exc)
+    return is_token_consumed(jti, repo_path=repo_path)
+
+
+def _consume_email_token_atomically(
+    *,
+    jti: str,
+    exp: int,
+    run_id: str,
+    repo_path: str,
+    consumed_by_email: Optional[str],
+) -> bool:
+    if not jti:
+        return False
+    store = SupabaseStore.from_env()
+    if store:
+        try:
+            consumed = store.consume_email_token(
+                jti=jti,
+                exp=exp,
+                run_id=run_id,
+                consumed_by_email=consumed_by_email,
+            )
+            if not consumed:
+                return False
+            mark_token_consumed(jti, exp, repo_path=repo_path)
+            return True
+        except SupabaseStoreError as exc:
+            logger.warning("Could not consume token in Supabase, using local ledger: %s", exc)
+    if is_token_consumed(jti, repo_path=repo_path):
+        return False
+    mark_token_consumed(jti, exp, repo_path=repo_path)
+    return True
+
+
+def _render_sso_login_gate_html(token: str, cfg: SSOConfig) -> tuple[int, str]:
+    """Render an unauthenticated SSO login gate without leaking plan details."""
+    if cfg.backend == "unconfigured":
+        return 503, _wrap_action_page(
+            "SSO Configuration Required",
+            "Approval authentication is required, but no SSO/OIDC provider is configured on the server. "
+            "Configure Supabase Auth or OIDC settings and retry.",
+            tone="error",
+        )
+
+    next_path = f"/api/approvals/email-action?token={quote(token, safe='')}"
+    if cfg.backend == "supabase" and cfg.supabase_login_method == "otp":
+        return 401, render_sso_otp_gate_page(next_path)
+
+    provider_label = (
+        f"Sign in with {cfg.supabase_login_method.upper()}"
+        if cfg.backend == "supabase" and cfg.supabase_login_method not in {"", "sso"}
+        else "Sign in with Enterprise SSO"
     )
+    return 401, render_sso_redirect_gate_page(auth_login_url(next_path), provider_label)
 
 
-def render_email_action_confirmation_html(token: str) -> tuple[int, str]:
+def render_email_action_confirmation_html(
+    token: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    session_user: Optional[AuthenticatedUser] = None,
+) -> tuple[int, str]:
     """Render a Gmail-scanner-safe confirmation form on GET without mutating any state."""
     try:
         claims = verify_email_action_token(token)
         validated_repo, _ = _validate_email_repo_target(str(claims.get("repo_path", ".")))
     except (ApprovalTokenError, ApiSecurityError) as exc:
         return 401 if isinstance(exc, ApprovalTokenError) else 422, _wrap_action_page(
-            "Invalid or Expired Approval Link",
-            f"<p style='color:#991b1b;font-size:14px;'>{html.escape(str(exc))}</p>",
+            "Invalid or Expired Approval Link", str(exc), tone="error"
         )
 
-    if is_token_consumed(str(claims.get("jti", "")), repo_path=validated_repo):
+    if _is_email_token_used(str(claims.get("jti", "")), validated_repo):
         return 409, _wrap_action_page(
             "Approval Link Already Used",
-            "<p style='color:#475569;font-size:14px;'>This email approval link has already been submitted. "
-            "Check the VulnFlow dashboard for the latest run status.</p>",
+            "This email approval link has already been submitted. Check the VulnFlow dashboard for the latest run status.",
         )
+
+    cfg = SSOConfig.from_env()
+    auth_user = session_user or (
+        resolve_authenticated_user(headers or {}, config=cfg) if headers else None
+    )
+    reviewer_group = str(claims["reviewer_group"])
+    if cfg.required:
+        if auth_user is None:
+            return _render_sso_login_gate_html(token, cfg)
+        allowed, auth_reason = authorize_approver(
+            auth_user,
+            required_group=reviewer_group,
+            expected_reviewer=str(claims.get("reviewer") or ""),
+            db_check=_db_approver_checker(validated_repo),
+            config=cfg,
+        )
+        if not allowed:
+            return 403, _wrap_action_page(
+                "Unauthorized Approver",
+                f"Signed in as {auth_user.email}, but access was denied: {auth_reason}.",
+                tone="error",
+            )
 
     action = str(claims["action"])
     plan_ids: List[str] = [str(p) for p in claims["plan_ids"]]
-    reviewer = str(claims["reviewer"])
-    reviewer_group = str(claims["reviewer_group"])
+    reviewer = auth_user.email if auth_user else str(claims["reviewer"])
     run_id = str(claims.get("run_id", ""))
 
     pending_by_id = {
         p.id: p for p in list_pending_approvals(repo_path=validated_repo)
     }
-
-    rows = []
-    for pid in plan_ids:
-        item = pending_by_id.get(pid)
-        pkg = html.escape(item.target_package if item else pid)
-        ver = html.escape(item.proposed_version if item else "")
-        tier = html.escape(item.risk_tier if item else "REVIEW")
-        desc = f" &rarr; <code>{ver}</code> ({tier})" if ver else ""
-        checkbox = (
-            f"<input type='checkbox' name='plan_id' value='{html.escape(pid, quote=True)}' checked "
-            "style='margin-right:8px;'>"
-            if action == "review"
-            else f"<input type='hidden' name='plan_id' value='{html.escape(pid, quote=True)}'>"
-        )
-        rows.append(
-            "<li style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:13px;'>"
-            f"<label style='display:flex;align-items:center;cursor:pointer;'>{checkbox}"
-            f"<span><strong>{pkg}</strong>{desc} "
-            f"<span style='color:#64748b;font-size:11px;font-family:monospace;'>[{html.escape(pid)}]</span>"
-            "</span></label></li>"
-        )
-
-    if action == "review":
-        buttons_html = (
-            "<button type='submit' name='decision' value='approve' "
-            "style='padding:10px 18px;margin-right:8px;background:#059669;color:#fff;border:none;"
-            "border-radius:6px;font-size:13px;font-weight:700;cursor:pointer;'>Approve Selected</button>"
-            "<button type='submit' name='decision' value='reject' "
-            "style='padding:10px 18px;background:#dc2626;color:#fff;border:none;"
-            "border-radius:6px;font-size:13px;font-weight:700;cursor:pointer;'>Reject Selected</button>"
-        )
-        heading = f"Review &amp; Select Plans ({len(plan_ids)})"
-    elif action == "approve":
-        buttons_html = (
-            "<input type='hidden' name='decision' value='approve'>"
-            "<button type='submit' "
-            "style='padding:10px 18px;background:#059669;color:#fff;border:none;"
-            f"border-radius:6px;font-size:13px;font-weight:700;cursor:pointer;'>Confirm Approve ({len(plan_ids)})</button>"
-        )
-        heading = f"Confirm Approval ({len(plan_ids)} plan(s))"
-    else:
-        buttons_html = (
-            "<input type='hidden' name='decision' value='reject'>"
-            "<button type='submit' "
-            "style='padding:10px 18px;background:#dc2626;color:#fff;border:none;"
-            f"border-radius:6px;font-size:13px;font-weight:700;cursor:pointer;'>Confirm Reject ({len(plan_ids)})</button>"
-        )
-        heading = f"Confirm Rejection ({len(plan_ids)} plan(s))"
-
-    body = (
-        f"<p style='font-size:13px;color:#334155;margin-top:0;'>Run: <code>{html.escape(run_id)}</code> &bull; "
-        f"Reviewer: <strong>{html.escape(reviewer)}</strong> ({html.escape(reviewer_group)})</p>"
-        "<form method='POST' action='/api/approvals/email-action'>"
-        f"<input type='hidden' name='token' value='{html.escape(token, quote=True)}'>"
-        "<ul style='list-style:none;margin:12px 0;padding:0;border:1px solid #cbd5e1;border-radius:6px;"
-        f"max-height:320px;overflow-y:auto;'>{''.join(rows)}</ul>"
-        "<label style='display:block;font-size:12px;font-weight:600;color:#475569;margin:12px 0 6px 0;'>"
-        "Reason / Audit Note (optional)</label>"
-        "<input type='text' name='reason' placeholder='Authorized via Email Digest' "
-        "style='width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;"
-        "border-radius:6px;font-size:13px;margin-bottom:16px;'>"
-        f"<div>{buttons_html}</div>"
-        "</form>"
+    plan_rows_data = [
+        {
+            "id": pid,
+            "package": pending_by_id[pid].target_package if pid in pending_by_id else pid,
+            "version": pending_by_id[pid].proposed_version if pid in pending_by_id else "",
+            "risk_tier": pending_by_id[pid].risk_tier if pid in pending_by_id else "REVIEW",
+        }
+        for pid in plan_ids
+    ]
+    return 200, render_approval_confirmation_page(
+        token=token,
+        action=action,
+        run_id=run_id,
+        reviewer=reviewer,
+        reviewer_group=reviewer_group,
+        auth_provider=auth_user.provider if auth_user else None,
+        plan_rows_data=plan_rows_data,
     )
-    return 200, _wrap_action_page(heading, body)
 
 
 def execute_email_action(
@@ -749,27 +813,69 @@ def execute_email_action(
     decision: Optional[str] = None,
     selected_plan_ids: Optional[List[str]] = None,
     reason: Optional[str] = None,
+    headers: Optional[Dict[str, str]] = None,
+    session_user: Optional[AuthenticatedUser] = None,
 ) -> tuple[int, Dict[str, Any], str]:
-    """Verify a signed email token on POST, enforce scope/replay protection, and record decisions."""
+    """Verify a signed email token on POST, enforce SSO/approver auth & replay protection, and record decisions."""
     try:
         claims = verify_email_action_token(token)
         validated_repo, _ = _validate_email_repo_target(str(claims.get("repo_path", ".")))
     except ApprovalTokenError as exc:
         return 401, {"error": str(exc)}, _wrap_action_page(
-            "Invalid or Expired Approval Link",
-            f"<p style='color:#991b1b;'>{html.escape(str(exc))}</p>",
+            "Invalid or Expired Approval Link", str(exc), tone="error"
         )
     except ApiSecurityError as exc:
         return 422, {"error": str(exc)}, _wrap_action_page(
-            "Invalid Repository Path",
-            f"<p style='color:#991b1b;'>{html.escape(str(exc))}</p>",
+            "Invalid Repository Path", str(exc), tone="error"
         )
 
+    cfg = SSOConfig.from_env()
+    auth_user = session_user or (
+        resolve_authenticated_user(headers or {}, config=cfg) if headers else None
+    )
+    reviewer_group = str(claims["reviewer_group"])
+    if cfg.required:
+        if auth_user is None:
+            status_code = 503 if cfg.backend == "unconfigured" else 401
+            err_msg = (
+                "Approval SSO provider is not configured"
+                if cfg.backend == "unconfigured"
+                else "SSO sign-in is required to execute this approval action"
+            )
+            _, gate_html = _render_sso_login_gate_html(token, cfg)
+            return status_code, {"error": err_msg}, gate_html
+
+        allowed, auth_reason = authorize_approver(
+            auth_user,
+            required_group=reviewer_group,
+            expected_reviewer=str(claims.get("reviewer") or ""),
+            db_check=_db_approver_checker(validated_repo),
+            config=cfg,
+        )
+        if not allowed:
+            audit_logger.log(
+                run_id=str(claims.get("run_id") or "approval_auth"),
+                event_type="APPROVAL_AUTH_DENIED",
+                actor=auth_user.email,
+                payload={
+                    "repo_path": validated_repo,
+                    "reviewer_group": reviewer_group,
+                    "expected_reviewer": claims.get("reviewer"),
+                    "auth_provider": auth_user.provider,
+                    "reason": auth_reason,
+                },
+            )
+            return 403, {"error": auth_reason}, _wrap_action_page(
+                "Unauthorized Approver",
+                f"Signed in as {auth_user.email}, but access was denied: {auth_reason}.",
+                tone="error",
+            )
+
     jti = str(claims.get("jti", ""))
-    if is_token_consumed(jti, repo_path=validated_repo):
+    if _is_email_token_used(jti, validated_repo):
         return 409, {"error": "Approval token has already been used"}, _wrap_action_page(
             "Approval Link Already Used",
-            "<p style='color:#475569;'>This approval action has already been recorded.</p>",
+            "This approval action has already been recorded.",
         )
 
     token_action = str(claims["action"]).lower()
@@ -780,7 +886,8 @@ def execute_email_action(
         if final_decision not in ("approve", "reject"):
             return 422, {"error": "Decision must be 'approve' or 'reject'"}, _wrap_action_page(
                 "Invalid Decision",
-                "<p style='color:#991b1b;'>Please select Approve or Reject.</p>",
+                "Please select Approve or Reject.",
+                tone="error",
             )
 
     allowed_ids = [str(p) for p in claims["plan_ids"]]
@@ -789,7 +896,8 @@ def execute_email_action(
         if unauthorized:
             return 403, {"error": "Selected plans exceed signed token scope"}, _wrap_action_page(
                 "Unauthorized Plan Selection",
-                "<p style='color:#991b1b;'>Selected plans do not match the signed token.</p>",
+                "Selected plans do not match the signed token.",
+                tone="error",
             )
         target_ids = list(dict.fromkeys(selected_plan_ids))
     else:
@@ -799,13 +907,38 @@ def execute_email_action(
     clean_reason = (reason or "").strip() or (
         "Authorized via Email Digest" if approved_flag else "Rejected via Email Digest"
     )
-    mark_token_consumed(jti, int(claims["exp"]), repo_path=validated_repo)
+    effective_reviewer = auth_user.email if auth_user else str(claims["reviewer"])
+    if not _consume_email_token_atomically(
+        jti=jti,
+        exp=int(claims["exp"]),
+        run_id=str(claims.get("run_id") or ""),
+        repo_path=validated_repo,
+        consumed_by_email=effective_reviewer,
+    ):
+        return 409, {"error": "Approval token has already been used"}, _wrap_action_page(
+            "Approval Link Already Used",
+            "This approval action has already been recorded.",
+        )
+
+    if auth_user is not None:
+        audit_logger.log(
+            run_id=str(claims.get("run_id") or "approval_auth"),
+            event_type="APPROVAL_IDENTITY_VERIFIED",
+            actor=auth_user.email,
+            payload={
+                "repo_path": validated_repo,
+                "reviewer_group": reviewer_group,
+                "auth_provider": auth_user.provider,
+                "auth_subject": auth_user.user_id,
+                "plan_ids": target_ids,
+            },
+        )
 
     batch_res = submit_batch_approval(
         plan_ids=target_ids,
         approved=approved_flag,
-        reviewer=str(claims["reviewer"]),
-        reviewer_group=str(claims["reviewer_group"]),
+        reviewer=effective_reviewer,
+        reviewer_group=reviewer_group,
         reason=clean_reason,
         repo_path=validated_repo,
         run_id=str(claims.get("run_id") or "") or None,
@@ -814,43 +947,44 @@ def execute_email_action(
     )
 
     verb = "Approved" if approved_flag else "Rejected"
-    resume_mode = batch_res.get("resume_mode")
-    if resume_mode == "github_workflow_dispatch":
-        status_line = (
-            "<p style='font-size:13px;color:#0f172a;'>GitHub Actions resume workflow triggered "
-            f"(<code>{html.escape(str(batch_res.get('terminal_status')))}</code>).</p>"
-        )
-    elif resume_mode in ("github_workflow_dispatch_unconfigured", "github_workflow_dispatch_failed"):
-        dispatch_info = batch_res.get("workflow_dispatch") or {}
-        detail = (
-            dispatch_info.get("reason")
-            or dispatch_info.get("error")
-            or batch_res.get("terminal_status")
-            or "unknown"
-        )
-        status_line = (
-            "<p style='font-size:13px;color:#b45309;'>Approval recorded, but GitHub Actions "
-            "resume workflow did <strong>not</strong> start "
-            f"(<code>{html.escape(str(detail))}</code>). Check <code>GITHUB_TOKEN</code> and "
-            "<code>VULNFLOW_GITHUB_RESUME_WORKFLOW</code> on the server.</p>"
-        )
-    elif resume_mode == "deferred_to_ci":
-        status_line = (
-            "<p style='font-size:13px;color:#334155;'>Approval recorded for remote CI repository; "
-            "remediation will resume on the next GitHub Actions run.</p>"
-        )
-    elif batch_res.get("terminal_status"):
-        status_line = (
-            f"<p style='font-size:13px;color:#334155;'>Workflow status: "
-            f"<strong>{html.escape(str(batch_res.get('terminal_status')))}</strong> "
-            f"(PRs opened: {batch_res.get('prs_opened', 0)})</p>"
-        )
-    else:
-        status_line = ""
-    result_html = _wrap_action_page(
-        f"{verb} {batch_res['count']} Plan(s)",
-        f"<p style='font-size:14px;color:#065f46;'>Recorded <strong>{verb.lower()}</strong> decision for "
-        f"<strong>{batch_res['count']}</strong> plan(s) by <code>{html.escape(str(claims['reviewer']))}</code> "
-        f"({html.escape(str(claims['reviewer_group']))}).</p>{status_line}",
+    result_html = render_approval_result_page(
+        verb=verb,
+        count=int(batch_res["count"]),
+        reviewer=effective_reviewer,
+        reviewer_group=str(claims["reviewer_group"]),
+        batch_res=batch_res,
     )
     return 200, batch_res, result_html
+
+
+def authorize_api_approval_actor(
+    *,
+    headers: Dict[str, str],
+    reviewer_group: str,
+    repo_path: str,
+    requested_reviewer: str,
+    api_token_authorized: bool,
+) -> tuple[int, str, str]:
+    """
+    Validate caller identity for POST /api/approvals/{plan_id}.
+    Returns (http_status, effective_reviewer, error_detail). status == 200 means allowed.
+    """
+    cfg = SSOConfig.from_env()
+    auth_user = resolve_authenticated_user(headers, config=cfg)
+    if auth_user is not None:
+        allowed, reason = authorize_approver(
+            auth_user,
+            required_group=reviewer_group,
+            db_check=_db_approver_checker(repo_path),
+            config=cfg,
+        )
+        if not allowed:
+            return 403, auth_user.email, reason
+        return 200, auth_user.email, ""
+
+    if api_token_authorized:
+        return 200, requested_reviewer, ""
+
+    if cfg.required:
+        return 401, "", "SSO sign-in or a valid API bearer token is required"
+    return 401, "", "Valid API bearer token required"
