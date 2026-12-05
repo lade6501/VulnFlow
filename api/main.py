@@ -38,7 +38,11 @@ from api.routes.auth import (
     handle_auth_session,
 )
 from api.routes.graph import get_graph_data
-from api.routes.metrics import get_metrics
+from api.routes.metrics import (
+    ask_executive_copilot,
+    generate_executive_brief,
+    get_metrics,
+)
 from api.routes.runs import (
     RunQueueFull,
     enqueue_run,
@@ -163,6 +167,42 @@ try:
     @app.get("/api/metrics")
     def api_metrics(limit: int = 500) -> dict[str, Any]:
         return get_metrics(limit=limit)
+
+    @app.post("/api/metrics/executive-brief")
+    async def api_metrics_executive_brief(request: Request) -> dict[str, Any]:
+        try:
+            raw = await _bounded_request_body(request)
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="JSON object expected")
+        limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+        return generate_executive_brief(
+            limit=limit,
+            force_refresh=bool(body.get("force_refresh", False)),
+            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+        )
+
+    @app.post("/api/metrics/ask")
+    async def api_metrics_ask(request: Request) -> dict[str, Any]:
+        try:
+            raw = await _bounded_request_body(request)
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="JSON object expected")
+        limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+        return ask_executive_copilot(
+            question=str(body.get("question", "")),
+            limit=limit,
+            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+        )
 
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str) -> dict[str, Any]:
@@ -376,6 +416,30 @@ except ImportError:
                 elif path == "/api/metrics" and method == "GET":
                     limit = int(params.get("limit", [500])[0])
                     await self._send_json(send, 200, get_metrics(limit=limit))
+                elif path == "/api/metrics/executive-brief" and method == "POST":
+                    body = await self._read_json(receive)
+                    limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                    await self._send_json(
+                        send,
+                        200,
+                        generate_executive_brief(
+                            limit=limit,
+                            force_refresh=bool(body.get("force_refresh", False)),
+                            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                        ),
+                    )
+                elif path == "/api/metrics/ask" and method == "POST":
+                    body = await self._read_json(receive)
+                    limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                    await self._send_json(
+                        send,
+                        200,
+                        ask_executive_copilot(
+                            question=str(body.get("question", "")),
+                            limit=limit,
+                            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                        ),
+                    )
                 elif (
                     path.startswith("/api/runs/")
                     and path.endswith("/report")

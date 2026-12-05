@@ -258,7 +258,7 @@ def get_approval_queue(
             logger.warning("Could not read the configured Supabase approval queue")
             queue.supabase_status = "unavailable"
 
-        runs = default_run_store.list_runs(limit=5000)
+        runs = default_run_store.list_runs(limit=100)
         if repo_path:
             runs = [
                 run for run in runs

@@ -40,7 +40,11 @@ from api.routes.auth import (
     handle_auth_session,
 )
 from api.routes.graph import get_graph_data
-from api.routes.metrics import get_metrics
+from api.routes.metrics import (
+    ask_executive_copilot,
+    generate_executive_brief,
+    get_metrics,
+)
 from api.routes.runs import RunQueueFull, enqueue_run, get_run, get_run_report, list_runs
 from api.security import (
     MAX_REQUEST_BYTES,
@@ -295,6 +299,32 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/auth/otp/verify":
                 req_headers = {key.lower(): value for key, value in self.headers.items()}
                 self._send_auth_response(handle_auth_otp_verify(raw_body, req_headers))
+                return
+
+            # 2c. Executive metrics brief & copilot
+            if path == "/api/metrics/executive-brief":
+                body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+                limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                self._send_json(
+                    200,
+                    generate_executive_brief(
+                        limit=limit,
+                        force_refresh=bool(body.get("force_refresh", False)),
+                        assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                    ),
+                )
+                return
+            if path == "/api/metrics/ask":
+                body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+                limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                self._send_json(
+                    200,
+                    ask_executive_copilot(
+                        question=str(body.get("question", "")),
+                        limit=limit,
+                        assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                    ),
+                )
                 return
 
             # 3. Signed email-action submission (protected by HMAC token + configurable SSO)
