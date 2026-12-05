@@ -82,6 +82,65 @@ export async function fetchPendingApprovals(repo?: string): Promise<ApprovalQueu
   return data;
 }
 
+export interface AuthSessionUser {
+  user_id: string;
+  email: string;
+  email_verified: boolean;
+  provider: string;
+  name?: string | null;
+  groups?: string[];
+}
+
+export interface AuthSessionState {
+  authenticated: boolean;
+  required: boolean;
+  mode: string;
+  backend: string;
+  login_method: string;
+  user: AuthSessionUser | null;
+}
+
+export async function fetchAuthSession(): Promise<AuthSessionState> {
+  const res = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include' });
+  if (!res.ok) throw new Error(`Auth session request failed (${res.status})`);
+  return res.json() as Promise<AuthSessionState>;
+}
+
+export function getSsoLoginUrl(nextPath: string = '/#/approval', provider?: string): string {
+  const params = new URLSearchParams({ next: nextPath });
+  if (provider) params.set('provider', provider);
+  return `${API_BASE}/api/auth/login?${params.toString()}`;
+}
+
+export async function sendEmailOtp(email: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await fetch(`${API_BASE}/api/auth/otp/send`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return res.ok ? { ok: true } : { ok: false, error: typeof data.error === 'string' ? data.error : 'Failed to send code' };
+}
+
+export async function verifyEmailOtp(email: string, code: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await fetch(`${API_BASE}/api/auth/otp/verify`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ email, code }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return res.ok ? { ok: true } : { ok: false, error: typeof data.error === 'string' ? data.error : 'Verification failed' };
+}
+
+export async function logoutSsoSession(): Promise<void> {
+  await fetch(`${API_BASE}/api/auth/logout`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+}
+
 export async function submitPlanApproval(
   planId: string,
   approved: boolean,
@@ -90,10 +149,11 @@ export async function submitPlanApproval(
   reviewerGroup: string = 'security',
   repoPath?: string,
   apiToken?: string
-): Promise<{ ok: boolean; status: string; terminalStatus?: string }> {
+): Promise<{ ok: boolean; status: string; terminalStatus?: string; error?: string }> {
   try {
     const res = await fetch(`${API_BASE}/api/approvals/${planId}`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
         ...(apiToken ? { Authorization: `Bearer ${apiToken}` } : {}),
@@ -107,11 +167,12 @@ export async function submitPlanApproval(
         resume: true,
       }),
     });
-    const data = res.ok ? await res.json() : {};
+    const data = await res.json().catch(() => ({}));
     return {
       ok: res.ok,
-      status: data.status || (res.status === 401 ? 'unauthorized' : 'error'),
+      status: data.status || (res.status === 401 ? 'unauthorized' : res.status === 403 ? 'forbidden' : 'error'),
       terminalStatus: data.terminal_status,
+      error: typeof data.detail === 'string' ? data.detail : typeof data.error === 'string' ? data.error : undefined,
     };
   } catch (err) {
     console.warn('Approval decision request failed', err);
