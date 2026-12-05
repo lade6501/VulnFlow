@@ -169,6 +169,8 @@ class FixerAgent:
                         "diff": tool_result.get("diff", ""),
                         "commit_sha": tool_result.get("commit_sha"),
                     }
+                    if isinstance(refactor_patch.get("llm_usage"), dict):
+                        refactor_evidence["llm_usage"] = refactor_patch["llm_usage"]
                     if plan.evidence is None:
                         plan.evidence = []
                     plan.evidence.append(refactor_evidence)
@@ -192,7 +194,7 @@ class FixerAgent:
         file_rel: str,
         context_snippet: str,
         failure_info: dict[str, Any],
-    ) -> dict[str, str] | None:
+    ) -> dict[str, Any] | None:
         """
         Formulate minimal replacement code via LLM or deterministic pattern codemods.
         """
@@ -257,7 +259,17 @@ class FixerAgent:
                     isinstance(proposal, CodeRefactorProposal)
                     and proposal.old_code in context_snippet
                 ):
-                    return proposal.model_dump()
+                    result = proposal.model_dump()
+                    usage = getattr(response, "usage", None)
+                    result["llm_usage"] = {
+                        "provider": getattr(response, "provider", None) or self.llm_client.get_provider_name(),
+                        "model": getattr(response, "model", None) or getattr(self.llm_client, "default_model", "default"),
+                        "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                        "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+                        "total_tokens": getattr(usage, "total_tokens", 0) or 0,
+                        "estimated_cost_usd": getattr(usage, "cost_estimate_usd", 0.0) or 0.0,
+                    }
+                    return result
             except (AttributeError, ValueError, TypeError, KeyError, OSError, RuntimeError, LLMError) as exc:
                 logger.debug("LLM code refactoring synthesis skipped: %s", exc)
 

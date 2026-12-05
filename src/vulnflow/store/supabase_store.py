@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +40,7 @@ class SupabaseConfig:
     organization_slug: str
     repository_key: str | None = None
     required: bool = False
-    timeout_seconds: float = 10.0
+    timeout_seconds: float = 25.0
 
     @classmethod
     def from_env(cls) -> SupabaseConfig | None:
@@ -70,11 +71,11 @@ class SupabaseConfig:
             "yes",
             "on",
         }
-        timeout_raw = os.getenv("VULNFLOW_SUPABASE_TIMEOUT_SECONDS", "10")
+        timeout_raw = os.getenv("VULNFLOW_SUPABASE_TIMEOUT_SECONDS", "25")
         try:
             timeout_seconds = max(1.0, float(timeout_raw))
         except ValueError:
-            timeout_seconds = 10.0
+            timeout_seconds = 25.0
         return cls(
             url=url,
             key=key,
@@ -230,16 +231,37 @@ class SupabaseStore:
         if extra_headers:
             headers.update(extra_headers)
         request = Request(url=url, data=body, headers=headers, method=method)
-        try:
-            with urlopen(request, timeout=self.config.timeout_seconds) as response:
-                raw = response.read()
-        except HTTPError as exc:
-            details = exc.read().decode("utf-8", errors="replace")[:1000]
-            raise SupabaseStoreError(
-                f"Supabase returned HTTP {exc.code}: {details}"
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise SupabaseStoreError(f"Could not reach Supabase: {exc}") from exc
+        normalized_path = path.lstrip("/")
+        max_attempts = (
+            2
+            if method.upper() == "GET" or normalized_path == "rpc/vulnflow_save_checkpoint"
+            else 1
+        )
+        raw = b""
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                with urlopen(request, timeout=self.config.timeout_seconds) as response:
+                    raw = response.read()
+                last_exc = None
+                break
+            except HTTPError as exc:
+                details = exc.read().decode("utf-8", errors="replace")[:1000]
+                raise SupabaseStoreError(
+                    f"Supabase returned HTTP {exc.code}: {details}"
+                ) from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    logger.warning(
+                        "Transient Supabase error on %s %s; retrying once: %s",
+                        method,
+                        normalized_path,
+                        exc,
+                    )
+                    time.sleep(0.5)
+        if last_exc is not None:
+            raise SupabaseStoreError(f"Could not reach Supabase: {last_exc}") from last_exc
         if not raw:
             return None
         try:
@@ -643,28 +665,57 @@ class SupabaseStore:
     def list_runs(self, limit: int = 50, repo_path: str | None = None) -> list[dict[str, Any]]:
         """List runs stored in Supabase for the configured organization."""
         org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
-        query: dict[str, str] = {
-            "select": (
-                "external_run_id,status,created_at,updated_at,"
-                "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
-                "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
-                "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status,plan_snapshot)"
-            ),
-            "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
-            "order": "updated_at.desc,created_at.desc",
-            "limit": str(max(1, limit)),
-        }
-        if repo_path:
-            query["vulnflow_repositories.repository_key"] = (
-                f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
-            )
-        result = self._request("GET", "vulnflow_runs", query=query)
-        if not isinstance(result, list):
-            raise SupabaseStoreError("Invalid run list returned by Supabase")
+        target_limit = max(1, limit)
+        page_size = min(target_limit, 20)
+
+        def _fetch_rows(select_clause: str) -> list[dict[str, Any]]:
+            collected: list[dict[str, Any]] = []
+            offset = 0
+            while len(collected) < target_limit:
+                batch_limit = min(page_size, target_limit - len(collected))
+                query: dict[str, str] = {
+                    "select": select_clause,
+                    "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
+                    "order": "updated_at.desc,created_at.desc",
+                    "limit": str(batch_limit),
+                }
+                if offset > 0:
+                    query["offset"] = str(offset)
+                if repo_path:
+                    query["vulnflow_repositories.repository_key"] = (
+                        f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
+                    )
+                result = self._request("GET", "vulnflow_runs", query=query)
+                if not isinstance(result, list):
+                    raise SupabaseStoreError("Invalid run list returned by Supabase")
+                batch = [row for row in result if isinstance(row, dict)]
+                collected.extend(batch)
+                if len(batch) < batch_limit:
+                    break
+                offset += len(batch)
+            return collected
+
+        full_select = (
+            "external_run_id,status,created_at,updated_at,"
+            "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+            "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
+            "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status)"
+        )
+        lightweight_select = (
+            "external_run_id,status,created_at,updated_at,"
+            "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+            "vulnflow_workflow_checkpoints(current_node,status,updated_at),"
+            "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status,plan_snapshot)"
+        )
+
+        try:
+            raw_rows = _fetch_rows(full_select)
+        except SupabaseStoreError as exc:
+            logger.warning("Full Supabase run list failed (%s); retrying lightweight query", exc)
+            raw_rows = _fetch_rows(lightweight_select)
+
         runs: list[dict[str, Any]] = []
-        for row in result:
-            if not isinstance(row, dict):
-                continue
+        for row in raw_rows:
             normalized = self._normalize_run_row(row)
             if normalized is not None:
                 runs.append(normalized)

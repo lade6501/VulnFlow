@@ -60,6 +60,7 @@ from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES, is_patchabl
 from vulnflow.policy.engine import default_policy_engine
 from vulnflow.reporting.pr_comment import format_campaign_pr_body, format_pr_body
 from vulnflow.store.run_store import default_run_store
+from vulnflow.store.supabase_store import SupabaseStoreError
 
 logger = logging.getLogger("vulnflow.orchestrator.nodes")
 
@@ -122,13 +123,26 @@ def _organization_graph_enabled() -> bool:
     }
 
 
+def _load_recent_runs_for_planning(limit: int = 25) -> list[dict[str, Any]]:
+    """Fetch bounded historical runs once for optional planning RAG context."""
+    try:
+        return default_run_store.list_runs(limit=limit)
+    except SupabaseStoreError as exc:
+        logger.warning("Skipping historical plan outcomes lookup: %s", exc)
+        return []
+
+
 def _previous_plan_outcomes(
-    plan: RemediationPlan, limit: int = 3
+    plan: RemediationPlan,
+    limit: int = 3,
+    *,
+    runs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve bounded local run history for the same remediation target."""
+    """Retrieve bounded run history for the same remediation target."""
     outcomes: list[dict[str, Any]] = []
     action = plan.action.value if hasattr(plan.action, "value") else str(plan.action)
-    for run in default_run_store.list_runs(limit=100):
+    candidate_runs = runs if runs is not None else _load_recent_runs_for_planning(limit=25)
+    for run in candidate_runs:
         snapshot = run.get("evidence_snapshot", {})
         if not isinstance(snapshot, dict):
             continue
@@ -345,6 +359,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
             )
 
         # 2. Formulate dependency package upgrade plans
+        recent_runs: list[dict[str, Any]] | None = None
         for group in state.root_cause_groups:
             rc_id = group["root_cause_id"]
             if "secret:" in rc_id.lower():
@@ -426,6 +441,8 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                     if group_name.strip()
                 ],
             }
+            if recent_runs is None:
+                recent_runs = _load_recent_runs_for_planning()
             plan_contexts[plan.id] = {
                 "run_id": state.run_id,
                 "current_version": findings_objs[0].version
@@ -437,7 +454,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                 "owners": owners,
                 "campaign_id": plan.campaign_id,
                 "advisories": advisories,
-                "previous_outcomes": _previous_plan_outcomes(plan),
+                "previous_outcomes": _previous_plan_outcomes(plan, runs=recent_runs),
             }
             plans.append(plan)
             state.append_audit(
@@ -1251,6 +1268,11 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                                 "file": refactor_res.get("file"),
                                 "symbol": refactor_res.get("symbol"),
                                 "rationale": refactor_res.get("rationale"),
+                                **(
+                                    {"llm_usage": refactor_res["llm_usage"]}
+                                    if isinstance(refactor_res.get("llm_usage"), dict)
+                                    else {}
+                                ),
                             },
                         )
                         retest_res = build_server.build_test(

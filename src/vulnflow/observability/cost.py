@@ -24,6 +24,7 @@ DEFAULT_PRICING: Dict[str, Tuple[float, float]] = {
     "claude-3-5-haiku-20241022": (0.80, 4.00),
     "claude-3-opus-20240229": (15.00, 75.00),
     # Nvidia NIM (standard catalog estimates per 1M tokens)
+    "nvidia/nemotron-3.5-lightning-30b-a3b": (0.20, 0.20),
     "minimaxai/minimax-m3.1-flash": (0.20, 0.20),
     "meta/llama-3.1-405b-instruct": (3.00, 3.00),
     "mistralai/mixtral-8x22b-instruct-v0.1": (0.90, 0.90),
@@ -33,6 +34,10 @@ DEFAULT_PRICING: Dict[str, Tuple[float, float]] = {
     "amazon.titan-text-express-v1": (0.20, 0.60),
     # OpenRouter passthrough / typical
     "openrouter/auto": (2.00, 8.00),
+    "meta-llama/llama-3.3-70b-instruct": (0.12, 0.30),
+    "anthropic/claude-3.5-sonnet": (3.00, 15.00),
+    "google/gemini-2.0-flash-001": (0.10, 0.40),
+    "deepseek/deepseek-chat": (0.14, 0.28),
     # Ollama / Local (zero direct cost)
     "ollama/default": (0.00, 0.00),
 }

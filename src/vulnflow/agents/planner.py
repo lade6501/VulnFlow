@@ -718,15 +718,33 @@ class PlannerAgent:
         *,
         cache_key: str,
         telemetry: dict[str, Any],
+        batch_size: int = 1,
     ) -> None:
         """Merge only descriptive fields; deterministic control fields stay untouched."""
         result = enrichment.model_dump(mode="json")
+        divisor = max(1, int(batch_size))
+        raw_cost = telemetry.get("estimated_cost_usd")
+        plan_cost = (
+            round(float(raw_cost) / divisor, 6)
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool)
+            else None
+        )
+        raw_prompt = telemetry.get("prompt_tokens")
+        raw_completion = telemetry.get("completion_tokens")
+        raw_total = telemetry.get("total_tokens")
         plan.llm_enrichment = {
             **result,
             "cache_key": cache_key,
+            "call_id": telemetry.get("call_id"),
+            "batch_size": divisor,
             "cached": bool(telemetry.get("cached", False)),
             "provider": telemetry.get("provider"),
             "model": telemetry.get("model"),
+            "prompt_tokens": int(round(raw_prompt / divisor)) if isinstance(raw_prompt, (int, float)) else None,
+            "completion_tokens": int(round(raw_completion / divisor)) if isinstance(raw_completion, (int, float)) else None,
+            "total_tokens": int(round(raw_total / divisor)) if isinstance(raw_total, (int, float)) else None,
+            "estimated_cost_usd": plan_cost,
+            "batch_cost_usd": raw_cost if isinstance(raw_cost, (int, float)) else None,
         }
         summary_lines = [
             "Graph/RAG batch enrichment:",
@@ -956,6 +974,7 @@ class PlannerAgent:
                         enrichment,
                         cache_key=cache_key,
                         telemetry=telemetry,
+                        batch_size=len(batch),
                     )
                     enrichment_payload = enrichment.model_dump(mode="json")
                     self._memory_enrichment_cache[cache_key] = enrichment_payload

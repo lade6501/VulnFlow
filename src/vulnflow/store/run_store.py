@@ -24,6 +24,11 @@ class RunStore:
     def __init__(self, base_dir: str = ".vulnflow/runs") -> None:
         self.base_dir = Path(base_dir)
         self._memory_runs: dict[str, dict[str, Any]] = {}
+        self.last_list_info: dict[str, Any] = {
+            "source": "local",
+            "supabase_status": "not_configured",
+            "error": None,
+        }
 
     def save_run(self, state: VulnFlowState) -> None:
         """Save a run summary plus evidence required for later report reconstruction."""
@@ -158,6 +163,7 @@ class RunStore:
     def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
         """List all runs ordered by most recent."""
         store = SupabaseStore.from_env()
+        supabase_failed = False
         if store is not None:
             runs_by_id: dict[str, dict[str, Any]] = {}
             try:
@@ -165,19 +171,41 @@ class RunStore:
                     rid = str(item.get("run_id") or "")
                     if rid:
                         runs_by_id[rid] = item
+                for rid, mem in self._memory_runs.items():
+                    if rid not in runs_by_id and mem.get("terminal_status") in {"queued", "running"}:
+                        runs_by_id[rid] = mem
+                sorted_runs = sorted(
+                    runs_by_id.values(), key=lambda r: r.get("created_at", 0), reverse=True
+                )
+                self.last_list_info = {
+                    "source": "supabase",
+                    "supabase_status": "checked",
+                    "error": None,
+                }
+                return sorted_runs[:limit]
             except Exception as exc:
                 log_or_raise(store, "run list", exc)
-            for rid, mem in self._memory_runs.items():
-                if rid not in runs_by_id and mem.get("terminal_status") in {"queued", "running"}:
-                    runs_by_id[rid] = mem
-            sorted_runs = sorted(
-                runs_by_id.values(), key=lambda r: r.get("created_at", 0), reverse=True
-            )
-            return sorted_runs[:limit]
+                supabase_failed = True
+                self.last_list_info = {
+                    "source": "local_fallback",
+                    "supabase_status": "unavailable",
+                    "error": str(exc),
+                }
+        if not supabase_failed:
+            self.last_list_info = {
+                "source": "local",
+                "supabase_status": "not_configured",
+                "error": None,
+            }
 
         runs: dict[str, dict[str, Any]] = dict(self._memory_runs)
 
-        search_dirs = [self.base_dir, Path("../fake-vuln-repo/.vulnflow"), Path(".vulnflow")]
+        search_dirs = [self.base_dir]
+        if self.base_dir == Path(".vulnflow/runs"):
+            repo_runs = Path(__file__).resolve().parents[3] / ".vulnflow" / "runs"
+            if repo_runs != self.base_dir.resolve():
+                search_dirs.append(repo_runs)
+        search_dirs.extend([Path("../fake-vuln-repo/.vulnflow"), Path(".vulnflow")])
         for s_dir in search_dirs:
             if s_dir.exists():
                 for f in s_dir.glob("*.json"):
