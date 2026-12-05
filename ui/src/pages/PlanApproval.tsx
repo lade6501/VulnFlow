@@ -3,8 +3,18 @@ ui/src/pages/PlanApproval.tsx
 Page presenting proposed remediation plans for human review, verification diffs, and sign-off.
 */
 
-import { useState } from 'react';
-import { submitPlanApproval, type ApprovalQueue, type PendingApprovalItem } from '../api/client';
+import { useEffect, useState } from 'react';
+import {
+  fetchAuthSession,
+  getSsoLoginUrl,
+  logoutSsoSession,
+  sendEmailOtp,
+  submitPlanApproval,
+  verifyEmailOtp,
+  type ApprovalQueue,
+  type AuthSessionState,
+  type PendingApprovalItem,
+} from '../api/client';
 import { PageHeader, RefreshButton } from '../components/Dashboard';
 import {
   IconCheck,
@@ -29,6 +39,60 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   const [selectedGroups, setSelectedGroups] = useState<Record<string, string>>({});
   const [apiToken, setApiToken] = useState('');
   const [repoOverride, setRepoOverride] = useState('');
+  const [authSession, setAuthSession] = useState<AuthSessionState | null>(null);
+  const [otpEmail, setOtpEmail] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+
+  const loadSession = async () => {
+    try {
+      setAuthSession(await fetchAuthSession());
+    } catch {
+      setAuthSession(null);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    fetchAuthSession().then(
+      (session) => {
+        if (active) setAuthSession(session);
+      },
+      () => {
+        if (active) setAuthSession(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSendOtp = async () => {
+    const res = await sendEmailOtp(otpEmail.trim());
+    if (res.ok) {
+      setOtpSent(true);
+      setMessage({ text: `Verification code sent to ${otpEmail.trim()}.`, type: 'success' });
+    } else {
+      setMessage({ text: res.error || 'Could not send verification code.', type: 'danger' });
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    const res = await verifyEmailOtp(otpEmail.trim(), otpCode.trim());
+    if (res.ok) {
+      setOtpCode('');
+      setOtpSent(false);
+      await loadSession();
+      setMessage({ text: `Signed in as ${otpEmail.trim()}.`, type: 'success' });
+    } else {
+      setMessage({ text: res.error || 'Invalid verification code.', type: 'danger' });
+    }
+  };
+
+  const handleLogout = async () => {
+    await logoutSsoSession();
+    await loadSession();
+  };
 
   const handleDecision = async (plan: PendingApprovalItem, approved: boolean) => {
     const outstandingGroups = (plan.requiredGroups || ['security']).filter(
@@ -41,7 +105,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
     const result = await submitPlanApproval(
       plan.id,
       approved,
-      import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
+      authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
       reason,
       reviewerGroup,
       repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
@@ -50,7 +114,9 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
 
     setMessage({
       text: result.status === 'unauthorized'
-        ? 'A valid API token is required to record a decision.'
+        ? (result.error || 'SSO sign-in or a valid API token is required to record a decision.')
+        : result.status === 'forbidden'
+          ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
         : !result.ok
         ? `Decision for ${plan.id} could not be recorded.`
         : result.status === 'pending'
@@ -84,12 +150,59 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         </div>
       )}
 
-      {plans.length > 0 && (
-        <section className="dashboard-panel panel-body" aria-labelledby="reviewer-heading">
-          <h2 id="reviewer-heading" className="panel-title mb-3">Reviewer settings</h2>
+      {(plans.length > 0 || authSession?.required) && (
+        <section className="dashboard-panel panel-body space-y-3" aria-labelledby="reviewer-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="reviewer-heading" className="panel-title">Reviewer identity &amp; settings</h2>
+            {authSession?.authenticated && authSession.user ? (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="status-pill" data-tone="green">
+                  <span className="status-dot" />
+                  {authSession.user.email} ({authSession.user.provider})
+                </span>
+                <button type="button" onClick={() => void handleLogout()} className="dashboard-button">
+                  Sign out
+                </button>
+              </div>
+            ) : authSession?.required && authSession.backend !== 'unconfigured' ? (
+              authSession.backend === 'supabase' && authSession.login_method === 'otp' ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="email"
+                    placeholder="approver@company.com"
+                    value={otpEmail}
+                    onChange={(event) => setOtpEmail(event.target.value)}
+                    className="field-control w-auto"
+                  />
+                  {!otpSent ? (
+                    <button type="button" onClick={() => void handleSendOtp()} className="dashboard-button dashboard-button-primary">
+                      Send email code
+                    </button>
+                  ) : (
+                    <>
+                      <input
+                        type="text"
+                        placeholder="6-digit code"
+                        value={otpCode}
+                        onChange={(event) => setOtpCode(event.target.value)}
+                        className="field-control w-28"
+                      />
+                      <button type="button" onClick={() => void handleVerifyOtp()} className="dashboard-button dashboard-button-primary">
+                        Verify code
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <a href={getSsoLoginUrl('/#/approval')} className="dashboard-button dashboard-button-primary">
+                  Sign in with {authSession.login_method === 'oidc' ? 'Enterprise SSO' : authSession.login_method.toUpperCase()}
+                </a>
+              )
+            ) : null}
+          </div>
           <div className="review-controls">
             <label>
-              Control-plane API token
+              Control-plane API token (optional if signed in via SSO)
               <input type="password" autoComplete="off" value={apiToken} onChange={(event) => setApiToken(event.target.value)} className="field-control" />
             </label>
             <label>

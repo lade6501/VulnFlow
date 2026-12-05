@@ -21,14 +21,28 @@ for _p in (str(_SRC_DIR), str(_REPO_ROOT)):
         sys.path.insert(0, _p)
 
 from api.routes.approvals import (
+    authorize_api_approval_actor,
     execute_email_action,
     get_approval_queue,
     render_email_action_confirmation_html,
     submit_approval,
     validate_approval_repo_target,
 )
+from api.routes.auth import (
+    AuthHttpResponse,
+    handle_auth_callback,
+    handle_auth_login,
+    handle_auth_logout,
+    handle_auth_otp_send,
+    handle_auth_otp_verify,
+    handle_auth_session,
+)
 from api.routes.graph import get_graph_data
-from api.routes.metrics import get_metrics
+from api.routes.metrics import (
+    ask_executive_copilot,
+    generate_executive_brief,
+    get_metrics,
+)
 from api.routes.runs import (
     RunQueueFull,
     enqueue_run,
@@ -76,10 +90,71 @@ try:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=configured_cors_origins(),
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-VulnFlow-Signature"],
     )
+
+    def _fastapi_auth_response(auth_resp: AuthHttpResponse) -> Any:
+        from fastapi.responses import Response
+
+        resp = Response(
+            content=auth_resp.body,
+            status_code=auth_resp.status_code,
+            media_type=auth_resp.content_type.split(";")[0],
+        )
+        for hdr_name, hdr_val in auth_resp.headers:
+            resp.headers.append(hdr_name, hdr_val)
+        return resp
+
+    @app.get("/api/auth/session")
+    def api_auth_session(request: Request) -> Any:
+        return _fastapi_auth_response(handle_auth_session(request.headers))
+
+    @app.get("/api/auth/login")
+    def api_auth_login(
+        request: Request, next: str = "/#/approval", provider: str = ""
+    ) -> Any:
+        return _fastapi_auth_response(
+            handle_auth_login(
+                next_path=next,
+                provider=provider or None,
+                headers=request.headers,
+            )
+        )
+
+    @app.get("/api/auth/callback")
+    def api_auth_callback(
+        request: Request, code: str = "", state: str = "", error: str = ""
+    ) -> Any:
+        return _fastapi_auth_response(
+            handle_auth_callback(
+                code=code,
+                state=state,
+                error=error,
+                headers=request.headers,
+            )
+        )
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout(request: Request) -> Any:
+        return _fastapi_auth_response(handle_auth_logout(request.headers))
+
+    @app.post("/api/auth/otp/send")
+    async def api_auth_otp_send(request: Request) -> Any:
+        try:
+            raw = await _bounded_request_body(request)
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        return _fastapi_auth_response(handle_auth_otp_send(raw, request.headers))
+
+    @app.post("/api/auth/otp/verify")
+    async def api_auth_otp_verify(request: Request) -> Any:
+        try:
+            raw = await _bounded_request_body(request)
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        return _fastapi_auth_response(handle_auth_otp_verify(raw, request.headers))
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -92,6 +167,42 @@ try:
     @app.get("/api/metrics")
     def api_metrics(limit: int = 500) -> dict[str, Any]:
         return get_metrics(limit=limit)
+
+    @app.post("/api/metrics/executive-brief")
+    async def api_metrics_executive_brief(request: Request) -> dict[str, Any]:
+        try:
+            raw = await _bounded_request_body(request)
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="JSON object expected")
+        limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+        return generate_executive_brief(
+            limit=limit,
+            force_refresh=bool(body.get("force_refresh", False)),
+            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+        )
+
+    @app.post("/api/metrics/ask")
+    async def api_metrics_ask(request: Request) -> dict[str, Any]:
+        try:
+            raw = await _bounded_request_body(request)
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="JSON object expected")
+        limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+        return ask_executive_copilot(
+            question=str(body.get("question", "")),
+            limit=limit,
+            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+        )
 
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str) -> dict[str, Any]:
@@ -152,10 +263,13 @@ try:
         return get_approval_queue(repo_path=repo_path)
 
     @app.get("/api/approvals/email-action")
-    def api_email_action_form(token: str = "") -> Any:
+    def api_email_action_form(request: Request, token: str = "") -> Any:
         from fastapi.responses import HTMLResponse
 
-        status_code, html_body = render_email_action_confirmation_html(token)
+        req_headers = {key.lower(): value for key, value in request.headers.items()}
+        status_code, html_body = render_email_action_confirmation_html(
+            token, headers=req_headers
+        )
         return HTMLResponse(content=html_body, status_code=status_code)
 
     @app.post("/api/approvals/email-action")
@@ -168,7 +282,8 @@ try:
         except RequestBodyTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
 
-        ctype = request.headers.get("content-type", "").lower()
+        req_headers = {key.lower(): value for key, value in request.headers.items()}
+        ctype = req_headers.get("content-type", "").lower()
         if "application/json" in ctype:
             try:
                 body = json.loads(raw.decode("utf-8") or "{}")
@@ -190,8 +305,9 @@ try:
             decision=decision,
             selected_plan_ids=list(selected) if selected else None,
             reason=reason,
+            headers=req_headers,
         )
-        if "application/json" in request.headers.get("accept", "").lower() or "application/json" in ctype:
+        if "application/json" in req_headers.get("accept", "").lower() or "application/json" in ctype:
             return JSONResponse(content=data, status_code=status_code)
         return HTMLResponse(content=html_body, status_code=status_code)
 
@@ -199,16 +315,24 @@ try:
     def api_approval(
         plan_id: str, body: ApprovalDecisionRequest, request: Request
     ) -> ApprovalDecisionResponse:
-        if not mutation_authorized(request.headers):
-            raise HTTPException(status_code=401, detail="Valid API bearer token required")
         try:
             repo_path = validate_approval_repo_target(body.repo_path)
         except ApiSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        req_headers = {key.lower(): value for key, value in request.headers.items()}
+        auth_status, effective_reviewer, auth_err = authorize_api_approval_actor(
+            headers=req_headers,
+            reviewer_group=body.reviewer_group,
+            repo_path=repo_path,
+            requested_reviewer=body.reviewer,
+            api_token_authorized=mutation_authorized(req_headers),
+        )
+        if auth_status != 200:
+            raise HTTPException(status_code=auth_status, detail=auth_err)
         return submit_approval(
             plan_id=plan_id,
             approved=body.approved,
-            reviewer=body.reviewer,
+            reviewer=effective_reviewer,
             reviewer_group=body.reviewer_group,
             reason=body.reason,
             repo_path=repo_path,
@@ -292,6 +416,30 @@ except ImportError:
                 elif path == "/api/metrics" and method == "GET":
                     limit = int(params.get("limit", [500])[0])
                     await self._send_json(send, 200, get_metrics(limit=limit))
+                elif path == "/api/metrics/executive-brief" and method == "POST":
+                    body = await self._read_json(receive)
+                    limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                    await self._send_json(
+                        send,
+                        200,
+                        generate_executive_brief(
+                            limit=limit,
+                            force_refresh=bool(body.get("force_refresh", False)),
+                            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                        ),
+                    )
+                elif path == "/api/metrics/ask" and method == "POST":
+                    body = await self._read_json(receive)
+                    limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                    await self._send_json(
+                        send,
+                        200,
+                        ask_executive_copilot(
+                            question=str(body.get("question", "")),
+                            limit=limit,
+                            assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                        ),
+                    )
                 elif (
                     path.startswith("/api/runs/")
                     and path.endswith("/report")
@@ -338,17 +486,50 @@ except ImportError:
                         validate_run_payload(json.loads(raw.decode("utf-8")))
                     )
                     await self._send_json(send, 202, result)
+                elif path == "/api/auth/session" and method == "GET":
+                    await self._send_auth_response(send, scope, handle_auth_session(self._headers(scope)))
+                elif path == "/api/auth/login" and method == "GET":
+                    await self._send_auth_response(
+                        send,
+                        scope,
+                        handle_auth_login(
+                            next_path=params.get("next", ["/#/approval"])[0],
+                            provider=params.get("provider", [""])[0] or None,
+                            headers=self._headers(scope),
+                        ),
+                    )
+                elif path == "/api/auth/callback" and method == "GET":
+                    await self._send_auth_response(
+                        send,
+                        scope,
+                        handle_auth_callback(
+                            code=params.get("code", [""])[0],
+                            state=params.get("state", [""])[0],
+                            error=params.get("error", [""])[0],
+                            headers=self._headers(scope),
+                        ),
+                    )
+                elif path == "/api/auth/logout" and method == "POST":
+                    await self._send_auth_response(send, scope, handle_auth_logout(self._headers(scope)))
+                elif path == "/api/auth/otp/send" and method == "POST":
+                    raw = await self._read_body(receive)
+                    await self._send_auth_response(send, scope, handle_auth_otp_send(raw, self._headers(scope)))
+                elif path == "/api/auth/otp/verify" and method == "POST":
+                    raw = await self._read_body(receive)
+                    await self._send_auth_response(send, scope, handle_auth_otp_verify(raw, self._headers(scope)))
                 elif path == "/api/approvals" and method == "GET":
                     repo_arg = params.get("repo", [""])[0]
                     approvals = get_approval_queue(
                         repo_path=validate_approval_repo_target(repo_arg) if repo_arg else None
                     )
-                    await self._send_json(send, 200, approvals)
+                    await self._send_json(send, 200, approvals, scope=scope)
                 elif path == "/api/approvals/email-action" and method == "GET":
                     token = params.get("token", [""])[0]
-                    status_code, html_body = render_email_action_confirmation_html(token)
+                    status_code, html_body = render_email_action_confirmation_html(
+                        token, headers=self._headers(scope)
+                    )
                     await self._send_response(
-                        send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                        send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8", scope=scope
                     )
                 elif path == "/api/approvals/email-action" and method == "POST":
                     headers = self._headers(scope)
@@ -371,34 +552,44 @@ except ImportError:
                         decision=decision,
                         selected_plan_ids=list(selected) if selected else None,
                         reason=reason,
+                        headers=headers,
                     )
                     if "application/json" in headers.get("accept", "").lower() or "application/json" in ctype:
-                        await self._send_json(send, status_code, data)
+                        await self._send_json(send, status_code, data, scope=scope)
                     else:
                         await self._send_response(
-                            send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
+                            send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8", scope=scope
                         )
                 elif path.startswith("/api/approvals/") and method == "POST":
-                    if not mutation_authorized(self._headers(scope)):
-                        await self._send_json(send, 401, {"error": "Unauthorized"})
-                        return
+                    headers = self._headers(scope)
                     plan_id = path.split("/")[-1]
                     body = await self._read_json(receive)
                     try:
                         request_model = ApprovalDecisionRequest.model_validate(body)
                     except ValidationError as exc:
-                        await self._send_json(send, 422, {"detail": exc.errors()})
+                        await self._send_json(send, 422, {"detail": exc.errors()}, scope=scope)
+                        return
+                    repo_target = validate_approval_repo_target(request_model.repo_path)
+                    auth_status, effective_reviewer, auth_err = authorize_api_approval_actor(
+                        headers=headers,
+                        reviewer_group=request_model.reviewer_group,
+                        repo_path=repo_target,
+                        requested_reviewer=request_model.reviewer,
+                        api_token_authorized=mutation_authorized(headers),
+                    )
+                    if auth_status != 200:
+                        await self._send_json(send, auth_status, {"error": auth_err}, scope=scope)
                         return
                     decision = submit_approval(
                         plan_id=plan_id,
                         approved=request_model.approved,
-                        reviewer=request_model.reviewer,
+                        reviewer=effective_reviewer,
                         reviewer_group=request_model.reviewer_group,
                         reason=request_model.reason,
-                        repo_path=validate_approval_repo_target(request_model.repo_path),
+                        repo_path=repo_target,
                         resume=request_model.resume,
                     )
-                    await self._send_json(send, 200, decision)
+                    await self._send_json(send, 200, decision, scope=scope)
                 elif path == "/api/graph" and method == "GET":
                     pkg = params.get("package", ["npm:lodash"])[0]
                     repo = params.get("repo", ["workspace"])[0]
@@ -475,14 +666,34 @@ except ImportError:
                 for key, value in scope.get("headers", [])
             }
 
-        async def _send_json(self, send: Any, status: int, data: Any) -> None:
+        async def _send_auth_response(
+            self, send: Any, scope: Any, auth_resp: AuthHttpResponse
+        ) -> None:
+            await self._send_response(
+                send,
+                auth_resp.status_code,
+                auth_resp.body,
+                auth_resp.content_type,
+                extra_headers=auth_resp.headers,
+                scope=scope,
+            )
+
+        async def _send_json(
+            self, send: Any, status: int, data: Any, scope: Any = None
+        ) -> None:
             if isinstance(data, BaseModel):
                 data = data.model_dump(mode="json", by_alias=True, exclude_none=True)
             raw = json.dumps(data).encode("utf-8")
-            await self._send_response(send, status, raw, "application/json")
+            await self._send_response(send, status, raw, "application/json", scope=scope)
 
         async def _send_response(
-            self, send: Any, status: int, body: bytes, content_type: str = "text/plain"
+            self,
+            send: Any,
+            status: int,
+            body: bytes,
+            content_type: str = "text/plain",
+            extra_headers: list[tuple[str, str]] | None = None,
+            scope: Any = None,
         ) -> None:
             headers = [
                 (b"content-type", content_type.encode("utf-8")),
@@ -494,8 +705,15 @@ except ImportError:
                 ),
             ]
             origins = configured_cors_origins()
-            if origins:
+            req_origin = self._headers(scope).get("origin", "") if scope else ""
+            if req_origin and req_origin in origins:
+                headers.append((b"access-control-allow-origin", req_origin.encode("utf-8")))
+                headers.append((b"access-control-allow-credentials", b"true"))
+                headers.append((b"vary", b"Origin"))
+            elif origins:
                 headers.append((b"access-control-allow-origin", origins[0].encode("utf-8")))
+            for hdr_name, hdr_val in extra_headers or []:
+                headers.append((hdr_name.lower().encode("latin-1"), hdr_val.encode("latin-1")))
             await send(
                 {"type": "http.response.start", "status": status, "headers": headers}
             )

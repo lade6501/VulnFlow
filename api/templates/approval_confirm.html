@@ -1,0 +1,12 @@
+<!--
+api/templates/approval_confirm.html
+Confirmation form rendered on GET /api/approvals/email-action before submitting approval.
+-->
+<p class='meta'>Run: <code>{{RUN_ID}}</code> &bull; Reviewer: <strong>{{REVIEWER}}</strong> ({{REVIEWER_GROUP}}){{VERIFIED_BADGE}}</p>
+<form method='POST' action='/api/approvals/email-action'>
+  <input type='hidden' name='token' value='{{TOKEN}}'>
+  <ul class='plan-list'>{{PLAN_ROWS}}</ul>
+  <label class='field-label'>Reason / Audit Note (optional)</label>
+  <input type='text' name='reason' placeholder='Authorized via Email Digest' class='field-input'>
+  <div>{{BUTTONS_HTML}}</div>
+</form>

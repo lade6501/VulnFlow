@@ -437,3 +437,67 @@ def test_high_graph_blast_radius_escalates_auto_plan_to_review() -> None:
     assert plan.risk_tier is RiskTier.REVIEW
     assert plan.requires_approval is True
     assert "Graph Governance" in plan.rationale
+
+
+def test_plan_node_fetches_run_history_once_and_degrades_on_supabase_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import vulnflow.orchestrator.nodes as nodes_mod
+    from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
+    from vulnflow.contracts.state import VulnFlowState
+    from vulnflow.store.supabase_store import SupabaseStoreError
+
+    findings = [
+        Finding(
+            id=f"FND-{idx}",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo=str(tmp_path),
+            package=f"npm:pkg-{idx}",
+            version="1.0.0",
+            severity=SeverityLevel.HIGH,
+            cve=[f"CVE-2026-000{idx}"],
+            fix_versions=["1.0.1"],
+            location=LocationInfo(file_path="package.json"),
+        )
+        for idx in range(3)
+    ]
+    state = VulnFlowState(
+        run_id="RUN-once",
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        deduped_findings=findings,
+        root_cause_groups=[
+            {"root_cause_id": f"PKG-npm:pkg-{idx}", "findings": [f.to_dict()], "is_direct": True}
+            for idx, f in enumerate(findings)
+        ],
+    )
+
+    calls: list[int] = []
+
+    def fake_list_runs(*, limit: int = 50) -> list[dict[str, Any]]:
+        calls.append(limit)
+        if len(calls) == 1:
+            raise SupabaseStoreError("Could not reach Supabase: The read operation timed out")
+        return []
+
+    monkeypatch.setattr(nodes_mod.default_run_store, "list_runs", fake_list_runs)
+    monkeypatch.setattr(nodes_mod, "advisory_search", lambda **_kw: [])
+    monkeypatch.setattr(nodes_mod, "find_blast_radius", lambda **_kw: {})
+    monkeypatch.setattr(
+        nodes_mod.default_planner_agent,
+        "plan_remediation",
+        lambda **kw: _plan(f"PLAN-{kw['root_cause_id']}", kw["root_cause_id"].replace("PKG-", "")),
+    )
+    monkeypatch.setattr(
+        nodes_mod.default_planner_agent,
+        "enrich_plans_batch",
+        lambda plans, *_args, **_kw: plans,
+    )
+
+    out = nodes_mod.plan_node(state)
+
+    assert len(calls) == 1
+    assert calls[0] == 25
+    assert len(out.plans) == 3
+

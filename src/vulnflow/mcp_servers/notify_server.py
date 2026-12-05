@@ -193,42 +193,50 @@ class NotifyServer:
             display_repo = configured_slug or repo
             git_ref = _resolve_git_ref()
             for grp, addrs in dispatch_targets:
-                reviewer_identity = addrs[0] if len(addrs) == 1 else f"{grp}-approver"
-                html_body = render_approval_digest_html(
-                    run_id=run_id,
-                    repo=token_repo,
-                    approved_plans=approved_plans,
-                    previously_approved_plans=prev_approved,
-                    pending_plans=pending_plans,
-                    reviewer=reviewer_identity,
-                    reviewer_group=grp,
-                    git_ref=git_ref,
-                    ui_base_url=base_url,
-                    signing_secret=signing_secret,
+                # When multiple reviewers belong to a group and signed tokens are enabled,
+                # issue per-recipient emails so each link is bound to a specific reviewer identity.
+                recipient_batches = (
+                    [[addr] for addr in addrs]
+                    if signing_secret and len(addrs) > 1
+                    else [addrs]
                 )
-                text_body = render_approval_digest_text(
-                    run_id=run_id,
-                    repo=token_repo,
-                    approved_plans=approved_plans,
-                    previously_approved_plans=prev_approved,
-                    pending_plans=pending_plans,
-                    reviewer=reviewer_identity,
-                    reviewer_group=grp,
-                    git_ref=git_ref,
-                    ui_base_url=base_url,
-                    signing_secret=signing_secret,
-                )
-                subject = redact_secrets(
-                    f"[VulnFlow] {len(pending_plans)} Remediation Plan(s) Awaiting Approval ({display_repo})"
-                )
-                res = resend_email_bridge.send_email(
-                    to=addrs,
-                    subject=subject,
-                    html=html_body,
-                    text=text_body,
-                )
-                res["reviewer_group"] = grp
-                email_deliveries.append(res)
+                for target_addrs in recipient_batches:
+                    reviewer_identity = target_addrs[0] if len(target_addrs) == 1 else f"{grp}-approver"
+                    html_body = render_approval_digest_html(
+                        run_id=run_id,
+                        repo=token_repo,
+                        approved_plans=approved_plans,
+                        previously_approved_plans=prev_approved,
+                        pending_plans=pending_plans,
+                        reviewer=reviewer_identity,
+                        reviewer_group=grp,
+                        git_ref=git_ref,
+                        ui_base_url=base_url,
+                        signing_secret=signing_secret,
+                    )
+                    text_body = render_approval_digest_text(
+                        run_id=run_id,
+                        repo=token_repo,
+                        approved_plans=approved_plans,
+                        previously_approved_plans=prev_approved,
+                        pending_plans=pending_plans,
+                        reviewer=reviewer_identity,
+                        reviewer_group=grp,
+                        git_ref=git_ref,
+                        ui_base_url=base_url,
+                        signing_secret=signing_secret,
+                    )
+                    subject = redact_secrets(
+                        f"[VulnFlow] {len(pending_plans)} Remediation Plan(s) Awaiting Approval ({display_repo})"
+                    )
+                    res = resend_email_bridge.send_email(
+                        to=target_addrs,
+                        subject=subject,
+                        html=html_body,
+                        text=text_body,
+                    )
+                    res["reviewer_group"] = grp
+                    email_deliveries.append(res)
 
         safe_repo = redact_secrets(str(repo))
         prev_suffix = f", {len(prev_approved)} previously approved" if prev_approved else ""

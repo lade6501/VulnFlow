@@ -150,6 +150,10 @@ def validate_structured_output(
     request_messages: list[LLMMessage | dict[str, str]] = list(active_messages)
     attempts_made = 0
     attempt_limit = max_retries + 1
+    cumulative_prompt = 0
+    cumulative_completion = 0
+    cumulative_total = 0
+    cumulative_cost = 0.0
 
     while attempts_made < attempt_limit:
         attempts_made += 1
@@ -159,10 +163,22 @@ def validate_structured_output(
             temperature=temperature,
             **kwargs,
         )
+        if getattr(response, "usage", None) is not None:
+            cumulative_prompt += int(getattr(response.usage, "prompt_tokens", 0) or 0)
+            cumulative_completion += int(getattr(response.usage, "completion_tokens", 0) or 0)
+            cumulative_total += int(getattr(response.usage, "total_tokens", 0) or 0)
+            cumulative_cost += float(getattr(response.usage, "cost_estimate_usd", 0.0) or 0.0)
 
         try:
             validated = parse_and_validate(response.content, response_schema)
             response.structured_data = validated
+            if getattr(response, "usage", None) is not None:
+                response.usage.prompt_tokens = cumulative_prompt
+                response.usage.completion_tokens = cumulative_completion
+                response.usage.total_tokens = cumulative_total or (
+                    cumulative_prompt + cumulative_completion
+                )
+                response.usage.cost_estimate_usd = round(cumulative_cost, 6)
             return response
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             hit_token_limit = response.finish_reason in {"length", "max_tokens"}

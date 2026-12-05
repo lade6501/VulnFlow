@@ -209,3 +209,89 @@ def test_default_org_infers_owner_from_remote_repo_slug(monkeypatch: Any) -> Non
         repo_path="Vishal-Lade/test-vulnflow-repo",
     )
     assert captured["payload"]["p_organization_slug"] == "custom-org"
+
+
+def test_supabase_default_timeout_and_transient_retry(monkeypatch: Any) -> None:
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "sb_secret_test")
+    monkeypatch.delenv("VULNFLOW_SUPABASE_TIMEOUT_SECONDS", raising=False)
+    cfg = SupabaseConfig.from_env()
+    assert cfg is not None
+    assert cfg.timeout_seconds == 25.0
+
+    store = SupabaseStore(cfg)
+    attempts = {"get": 0, "checkpoint": 0, "other_post": 0}
+
+    class FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_urlopen(request: Any, timeout: float) -> FakeResponse:
+        assert timeout == 25.0
+        method = request.get_method()
+        url = request.full_url
+        if method == "GET":
+            attempts["get"] += 1
+            if attempts["get"] == 1:
+                raise TimeoutError("The read operation timed out")
+            return FakeResponse(b"[]")
+        if "rpc/vulnflow_save_checkpoint" in url:
+            attempts["checkpoint"] += 1
+            if attempts["checkpoint"] == 1:
+                raise TimeoutError("The read operation timed out")
+            return FakeResponse(b"null")
+        attempts["other_post"] += 1
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(supabase_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(supabase_module.time, "sleep", lambda _secs: None)
+
+    assert store._request("GET", "vulnflow_runs") == []
+    assert attempts["get"] == 2
+
+    store.save_checkpoint(
+        VulnFlowState(run_id="RUN-retry", repo_path="acme/payments", terminal_status="completed")
+    )
+    assert attempts["checkpoint"] == 2
+
+    try:
+        store._request("POST", "rpc/vulnflow_other", payload={"ok": True})
+    except supabase_module.SupabaseStoreError:
+        pass
+    else:
+        raise AssertionError("Non-idempotent POST should not retry on timeout")
+    assert attempts["other_post"] == 1
+
+
+def test_list_runs_uses_smaller_pages_and_skips_duplicate_plan_snapshot(
+    monkeypatch: Any,
+) -> None:
+    store = SupabaseStore(
+        SupabaseConfig(
+            url="https://example.supabase.co",
+            key="sb_secret_test",
+            organization_slug="acme",
+        )
+    )
+    queries: list[dict[str, str]] = []
+
+    def fake_request(_method: str, _resource: str, *, query: dict[str, str] | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
+        queries.append(dict(query or {}))
+        return []
+
+    monkeypatch.setattr(store, "_request", fake_request)
+    store.list_runs(limit=50)
+
+    assert len(queries) == 1
+    assert queries[0]["limit"] == "20"
+    assert "plan_snapshot" not in queries[0]["select"]
+

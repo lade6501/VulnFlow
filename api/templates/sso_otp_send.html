@@ -1,0 +1,10 @@
+<!--
+api/templates/sso_otp_send.html
+Supabase Auth email OTP sign-in request form.
+-->
+<form method='POST' action='/api/auth/otp/send'>
+  <input type='hidden' name='next' value='{{NEXT_PATH}}'>
+  <label class='field-label'>Corporate Email</label>
+  <input type='email' name='email' required placeholder='security-lead@company.com' class='field-input'>
+  <button type='submit' class='btn btn-dark'>Send Verification Code</button>
+</form>

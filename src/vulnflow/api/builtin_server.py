@@ -23,14 +23,28 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from api.routes.approvals import (
+    authorize_api_approval_actor,
     execute_email_action,
     get_approval_queue,
     render_email_action_confirmation_html,
     submit_approval,
     validate_approval_repo_target,
 )
+from api.routes.auth import (
+    AuthHttpResponse,
+    handle_auth_callback,
+    handle_auth_login,
+    handle_auth_logout,
+    handle_auth_otp_send,
+    handle_auth_otp_verify,
+    handle_auth_session,
+)
 from api.routes.graph import get_graph_data
-from api.routes.metrics import get_metrics
+from api.routes.metrics import (
+    ask_executive_copilot,
+    generate_executive_brief,
+    get_metrics,
+)
 from api.routes.runs import RunQueueFull, enqueue_run, get_run, get_run_report, list_runs
 from api.security import (
     MAX_REQUEST_BYTES,
@@ -57,7 +71,10 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
         logger.debug("%s - %s", self.address_string(), format % args)
 
     def _set_cors_headers(
-        self, content_type: str = "application/json", length: int = 0
+        self,
+        content_type: str = "application/json",
+        length: int = 0,
+        extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
@@ -65,6 +82,7 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
         allowed_origins = configured_cors_origins()
         if request_origin in allowed_origins:
             self.send_header("Access-Control-Allow-Origin", request_origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
         self.send_header(
             "Access-Control-Allow-Methods", "GET, POST, OPTIONS"
@@ -73,6 +91,8 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, X-VulnFlow-Signature",
         )
+        for hdr_name, hdr_val in extra_headers or []:
+            self.send_header(hdr_name, hdr_val)
         self.end_headers()
 
     def _send_json(self, status: int, data: Any) -> None:
@@ -85,10 +105,27 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
         )
         self.wfile.write(raw)
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         self.send_response(status)
-        self._set_cors_headers(content_type=content_type, length=len(body))
-        self.wfile.write(body)
+        self._set_cors_headers(
+            content_type=content_type, length=len(body), extra_headers=extra_headers
+        )
+        if body:
+            self.wfile.write(body)
+
+    def _send_auth_response(self, auth_resp: AuthHttpResponse) -> None:
+        self._send_bytes(
+            auth_resp.status_code,
+            auth_resp.body,
+            auth_resp.content_type,
+            extra_headers=auth_resp.headers,
+        )
 
     def do_OPTIONS(self) -> None:
         """Handle CORS pre-flight requests."""
@@ -149,7 +186,34 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(404, {"detail": f"Run {run_id} not found"})
                 return
 
-            # 5. List approvals
+            # 5. Auth routes
+            if path == "/api/auth/session":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(handle_auth_session(req_headers))
+                return
+            if path == "/api/auth/login":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(
+                    handle_auth_login(
+                        next_path=params.get("next", ["/#/approval"])[0],
+                        provider=params.get("provider", [""])[0] or None,
+                        headers=req_headers,
+                    )
+                )
+                return
+            if path == "/api/auth/callback":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(
+                    handle_auth_callback(
+                        code=params.get("code", [""])[0],
+                        state=params.get("state", [""])[0],
+                        error=params.get("error", [""])[0],
+                        headers=req_headers,
+                    )
+                )
+                return
+
+            # 5a. List approvals
             if path == "/api/approvals":
                 repo = params.get("repo", [""])[0]
                 response = get_approval_queue(
@@ -161,7 +225,10 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
             # 5b. Signed email-action confirmation page
             if path == "/api/approvals/email-action":
                 token = params.get("token", [""])[0]
-                status_code, html_body = render_email_action_confirmation_html(token)
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                status_code, html_body = render_email_action_confirmation_html(
+                    token, headers=req_headers
+                )
                 self._send_bytes(
                     status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
                 )
@@ -220,9 +287,50 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(202, res)
                 return
 
-            # 3. Signed email-action submission (protected by HMAC token, not Bearer API token)
+            # 2b. Auth mutations
+            if path == "/api/auth/logout":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(handle_auth_logout(req_headers))
+                return
+            if path == "/api/auth/otp/send":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(handle_auth_otp_send(raw_body, req_headers))
+                return
+            if path == "/api/auth/otp/verify":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                self._send_auth_response(handle_auth_otp_verify(raw_body, req_headers))
+                return
+
+            # 2c. Executive metrics brief & copilot
+            if path == "/api/metrics/executive-brief":
+                body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+                limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                self._send_json(
+                    200,
+                    generate_executive_brief(
+                        limit=limit,
+                        force_refresh=bool(body.get("force_refresh", False)),
+                        assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                    ),
+                )
+                return
+            if path == "/api/metrics/ask":
+                body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+                limit = int(body.get("limit", 500)) if isinstance(body.get("limit"), int) else 500
+                self._send_json(
+                    200,
+                    ask_executive_copilot(
+                        question=str(body.get("question", "")),
+                        limit=limit,
+                        assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                    ),
+                )
+                return
+
+            # 3. Signed email-action submission (protected by HMAC token + configurable SSO)
             if path == "/api/approvals/email-action":
-                ctype = self.headers.get("Content-Type", "").lower()
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                ctype = req_headers.get("content-type", "").lower()
                 if "application/json" in ctype:
                     body = json.loads(raw_body.decode("utf-8") or "{}")
                     token = str(body.get("token", ""))
@@ -240,8 +348,9 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                     decision=decision,
                     selected_plan_ids=list(selected) if selected else None,
                     reason=reason,
+                    headers=req_headers,
                 )
-                if "application/json" in self.headers.get("Accept", "").lower() or "application/json" in ctype:
+                if "application/json" in req_headers.get("accept", "").lower() or "application/json" in ctype:
                     self._send_json(status_code, data)
                 else:
                     self._send_bytes(
@@ -251,24 +360,31 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
 
             # 4. Approve plan
             if path.startswith("/api/approvals/"):
-                if not mutation_authorized(
-                    {key.lower(): value for key, value in self.headers.items()}
-                ):
-                    self._send_json(401, {"error": "Unauthorized"})
-                    return
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
                 plan_id = path.strip("/").split("/")[-1]
                 try:
                     request_model = ApprovalDecisionRequest.model_validate_json(raw_body)
                 except ValidationError as exc:
                     self._send_json(422, {"detail": exc.errors()})
                     return
+                repo_target = validate_approval_repo_target(request_model.repo_path)
+                auth_status, effective_reviewer, auth_err = authorize_api_approval_actor(
+                    headers=req_headers,
+                    reviewer_group=request_model.reviewer_group,
+                    repo_path=repo_target,
+                    requested_reviewer=request_model.reviewer,
+                    api_token_authorized=mutation_authorized(req_headers),
+                )
+                if auth_status != 200:
+                    self._send_json(auth_status, {"error": auth_err})
+                    return
                 approval = submit_approval(
                     plan_id=plan_id,
                     approved=request_model.approved,
-                    reviewer=request_model.reviewer,
+                    reviewer=effective_reviewer,
                     reviewer_group=request_model.reviewer_group,
                     reason=request_model.reason,
-                    repo_path=validate_approval_repo_target(request_model.repo_path),
+                    repo_path=repo_target,
                     resume=request_model.resume,
                 )
                 self._send_json(200, approval)
