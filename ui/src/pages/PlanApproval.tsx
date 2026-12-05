@@ -53,7 +53,18 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   };
 
   useEffect(() => {
-    void loadSession();
+    let active = true;
+    fetchAuthSession().then(
+      (session) => {
+        if (active) setAuthSession(session);
+      },
+      () => {
+        if (active) setAuthSession(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleSendOtp = async () => {
