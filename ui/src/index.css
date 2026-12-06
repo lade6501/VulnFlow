@@ -271,6 +271,7 @@
   .dashboard-notice { border: 1px solid #efd5a9; border-radius: 10px; background: #fff6e5; padding: 11px 14px; color: #734716; font-size: 13px; line-height: 1.5; }
   .dashboard-notice[data-tone="red"] { border-color: #f0cbd3; background: #fff0f4; color: #8c2540; }
   .dashboard-notice[data-tone="green"] { border-color: #bee6d2; background: #edf9f2; color: #1d6149; }
+  .dashboard-toast { position: fixed; right: 20px; bottom: 20px; z-index: 50; width: min(440px, calc(100vw - 32px)); box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16); }
   .empty-state { padding: clamp(28px, 6vw, 68px) 18px; text-align: center; }
   .empty-state .stat-icon { width: 48px; height: 48px; margin: 0 auto 13px; border-radius: 14px; }
   .empty-state .panel-caption { max-width: 52ch; margin: 6px auto 0; }
