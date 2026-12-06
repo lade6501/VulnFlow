@@ -43,6 +43,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   const [otpEmail, setOtpEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
 
   const loadSession = async () => {
     try {
@@ -66,6 +67,12 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!message) return undefined;
+    const timer = window.setTimeout(() => setMessage(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
 
   const handleSendOtp = async () => {
     const res = await sendEmailOtp(otpEmail.trim());
@@ -102,31 +109,36 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
     const reason = approved
       ? 'Authorized via VulnFlow Control Plane'
       : 'Rejected by security reviewer';
-    const result = await submitPlanApproval(
-      plan.id,
-      approved,
-      authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
-      reason,
-      reviewerGroup,
-      repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
-      apiToken.trim(),
-    );
+    setSubmittingId(plan.id);
+    try {
+      const result = await submitPlanApproval(
+        plan.id,
+        approved,
+        authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
+        reason,
+        reviewerGroup,
+        repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
+        apiToken.trim(),
+      );
 
-    setMessage({
-      text: result.status === 'unauthorized'
-        ? (result.error || 'SSO sign-in or a valid API token is required to record a decision.')
-        : result.status === 'forbidden'
-          ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
-        : !result.ok
-        ? `Decision for ${plan.id} could not be recorded.`
-        : result.status === 'pending'
-          ? `${reviewerGroup} approval recorded for ${plan.id}; additional groups are still pending.`
-          : approved
-            ? `Plan ${plan.id} approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`
-            : `Plan ${plan.id} rejected. Policy block enforced.`,
-      type: result.ok ? 'success' : 'danger',
-    });
-    if (result.ok) await onDecisionRecorded();
+      setMessage({
+        text: result.status === 'unauthorized'
+          ? (result.error || 'SSO sign-in or a valid API token is required to record a decision.')
+          : result.status === 'forbidden'
+            ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
+          : !result.ok
+          ? `Decision for ${plan.id} could not be recorded.`
+          : result.status === 'pending'
+            ? `${reviewerGroup} approval recorded for ${plan.id}; additional groups are still pending.`
+            : approved
+              ? `Plan ${plan.id} approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`
+              : `Plan ${plan.id} rejected. Policy block enforced.`,
+        type: result.ok ? 'success' : 'danger',
+      });
+      if (result.ok) await onDecisionRecorded();
+    } finally {
+      setSubmittingId(null);
+    }
   };
 
   return (
@@ -216,15 +228,24 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
       {message && (
         <div
           role="status"
-          className="dashboard-notice flex items-center gap-2"
+          aria-live="polite"
+          className="dashboard-notice dashboard-toast flex items-start gap-2.5"
           data-tone={message.type === 'success' ? 'green' : 'red'}
         >
           {message.type === 'success' ? (
-            <IconCheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+            <IconCheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           ) : (
-            <IconAlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <IconAlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
           )}
-          <span>{message.text}</span>
+          <span className="flex-1">{message.text}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setMessage(null)}
+            className="shrink-0 rounded px-1.5 py-0.5 text-xs font-semibold opacity-70 hover:opacity-100"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -324,11 +345,26 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                   </select>
                 )}
                 <div className="ml-auto flex flex-wrap gap-2">
-                  <button type="button" onClick={() => void handleDecision(p, false)} className="dashboard-button text-rose-800">
+                  <button
+                    type="button"
+                    disabled={submittingId === p.id}
+                    onClick={() => void handleDecision(p, false)}
+                    className="dashboard-button text-rose-800"
+                  >
                     Reject proposal
                   </button>
-                  <button type="button" onClick={() => void handleDecision(p, true)} className="dashboard-button dashboard-button-primary">
-                    <IconCheck className="size-4" /> {p.action === 'EXCEPTION' ? 'Acknowledge exception' : 'Authorize & resume'}
+                  <button
+                    type="button"
+                    disabled={submittingId === p.id}
+                    onClick={() => void handleDecision(p, true)}
+                    className="dashboard-button dashboard-button-primary"
+                  >
+                    <IconCheck className="size-4" />{' '}
+                    {submittingId === p.id
+                      ? 'Submitting…'
+                      : p.action === 'EXCEPTION'
+                        ? 'Acknowledge exception'
+                        : 'Authorize & resume'}
                   </button>
                 </div>
               </div>
