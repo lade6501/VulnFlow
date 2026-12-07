@@ -41,9 +41,61 @@ _RUN_EXECUTOR = ThreadPoolExecutor(
 _RUN_SLOTS = BoundedSemaphore(_RUN_CAPACITY)
 
 
-def list_runs(limit: int = 50) -> List[Dict[str, Any]]:
-    """Return recent remediation runs."""
+_VALID_RUN_SECTIONS = frozenset({
+    "overview",
+    "findings",
+    "plans",
+    "logs",
+    "verification",
+    "audit",
+    "dependencies",
+})
+
+
+def list_runs(limit: int = 10) -> List[Dict[str, Any]]:
+    """Return recent lightweight remediation run summaries."""
     return default_run_store.list_runs(limit=limit)
+
+
+def list_runs_paginated(
+    *,
+    page: int = 1,
+    limit: int = 10,
+    offset: int | None = None,
+    status: str | None = None,
+    repo: str | None = None,
+    query: str | None = None,
+) -> Dict[str, Any]:
+    """Return a server-paginated, filtered page of lightweight run summaries."""
+    safe_limit = min(max(1, limit), 100)
+    safe_page = max(1, page)
+    safe_offset = max(0, offset) if offset is not None else (safe_page - 1) * safe_limit
+    if offset is not None:
+        safe_page = (safe_offset // safe_limit) + 1
+
+    res = default_run_store.list_runs_paginated(
+        limit=safe_limit,
+        offset=safe_offset,
+        status=status,
+        repo=repo,
+        query=query,
+    )
+    items = res.get("runs") or []
+    raw_total = res.get("total")
+    total = int(raw_total) if raw_total is not None else len(items)
+    total_pages = max(1, (total + safe_limit - 1) // safe_limit)
+    return {
+        "runs": items,
+        "pagination": {
+            "page": safe_page,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "total": total,
+            "total_pages": total_pages,
+            "has_next": safe_offset + len(items) < total,
+            "has_prev": safe_offset > 0,
+        },
+    }
 
 
 def get_run(run_id: str) -> Optional[Dict[str, Any]]:
@@ -51,6 +103,28 @@ def get_run(run_id: str) -> Optional[Dict[str, Any]]:
     if not re.fullmatch(r"RUN-[a-zA-Z0-9-]+", run_id):
         return None
     return default_run_store.get_run(run_id)
+
+
+def get_run_section(
+    run_id: str,
+    section: str,
+    *,
+    offset: int = 0,
+    limit: int = 10,
+    severity: str | None = None,
+) -> Optional[Dict[str, Any]]:
+    """Return one on-demand detail slice for a single remediation run."""
+    if not re.fullmatch(r"RUN-[a-zA-Z0-9-]+", run_id):
+        return None
+    if section not in _VALID_RUN_SECTIONS:
+        return None
+    return default_run_store.get_run_section(
+        run_id,
+        section,
+        offset=max(0, offset),
+        limit=min(max(1, limit), 200),
+        severity=severity,
+    )
 
 
 def get_run_report(run_id: str) -> Optional[str]:

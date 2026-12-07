@@ -278,3 +278,36 @@ export const IconInbox: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) 
     <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
   </svg>
 );
+
+export const IconChevronDown: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    width={size}
+    height={size}
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <polyline points="6 9 12 15 18 9" />
+  </svg>
+);
+
+export const IconArrowUp: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    width={size}
+    height={size}
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <line x1="12" x2="12" y1="19" y2="5" />
+    <polyline points="5 12 12 5 19 12" />
+  </svg>
+);

@@ -3,8 +3,16 @@ ui/src/pages/GraphExplorer.tsx
 Explore the dependency paths and blast radius recorded in a remediation run.
 */
 
-import { useEffect, useState } from 'react';
-import { fetchRunDependencyEvidence, type DependencyFinding, type RunDependencyEvidence, type RunSummary } from '../api/client';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import {
+  fetchRunDependencyEvidence,
+  isTerminalRunStatus,
+  type DependencyFinding,
+  type RunDependencyEvidence,
+  type RunSummary,
+} from '../api/client';
+import { queryKeys } from '../api/queryClient';
 import { PageHeader, RefreshButton } from '../components/Dashboard';
 
 interface DependencyPath {
@@ -67,36 +75,24 @@ function recordedImpact(evidence: RunDependencyEvidence, rootIds: Set<string>) {
   return impact;
 }
 
-function RunDependencies({ runId }: { runId: string }) {
-  const [evidence, setEvidence] = useState<RunDependencyEvidence | null>();
+function RunDependencies({ runId, terminal }: { runId: string; terminal: boolean }) {
   const [selectedPackage, setSelectedPackage] = useState('');
-  const [attempt, setAttempt] = useState(0);
+  const depQuery = useQuery({
+    queryKey: queryKeys.runs.dependencies(runId),
+    queryFn: ({ signal }) => fetchRunDependencyEvidence(runId, signal),
+    staleTime: terminal ? Infinity : 10_000,
+  });
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchRunDependencyEvidence(runId, controller.signal).then(
-      (data) => {
-        if (!controller.signal.aborted) setEvidence(data);
-      },
-      () => {
-        if (!controller.signal.aborted) setEvidence(null);
-      },
-    );
-    return () => controller.abort();
-  }, [runId, attempt]);
-
-  if (evidence === undefined) return <p role="status" className="dashboard-panel empty-state panel-caption">Loading dependency evidence…</p>;
-  if (evidence === null) {
+  if (depQuery.isPending) return <p role="status" className="dashboard-panel empty-state panel-caption">Loading dependency evidence…</p>;
+  if (depQuery.isError || !depQuery.data) {
     return (
       <div className="dashboard-notice flex flex-wrap items-center justify-between gap-3" data-tone="red">
         <p role="alert">Could not load dependency evidence for this run.</p>
-        <button type="button" className="dashboard-button" onClick={() => {
-          setEvidence(undefined);
-          setAttempt((current) => current + 1);
-        }}>Try again</button>
+        <button type="button" className="dashboard-button" onClick={() => void depQuery.refetch()}>Try again</button>
       </div>
     );
   }
+  const evidence = depQuery.data;
 
   const packages = packagePaths(evidence);
   const packageNames = [...packages.keys()].sort();
@@ -163,9 +159,10 @@ interface GraphExplorerProps {
 export default function GraphExplorer({ runs, failed, refreshing, onRefresh }: GraphExplorerProps) {
   const [selectedRun, setSelectedRun] = useState('');
   const savedRuns = runs?.filter((run) => run.terminal_status !== 'running' && run.terminal_status !== 'queued') ?? [];
-  const runId = savedRuns.find((run) => run.run_id === selectedRun)?.run_id
-    ?? savedRuns.find((run) => run.findings_count > 0)?.run_id
-    ?? savedRuns[0]?.run_id;
+  const activeRun = savedRuns.find((run) => run.run_id === selectedRun)
+    ?? savedRuns.find((run) => run.findings_count > 0)
+    ?? savedRuns[0];
+  const runId = activeRun?.run_id;
 
   return (
     <div className="dashboard-page">
@@ -187,7 +184,7 @@ export default function GraphExplorer({ runs, failed, refreshing, onRefresh }: G
               </select>
             </label>
           </div>
-          <RunDependencies key={runId} runId={runId} />
+          <RunDependencies key={runId} runId={runId} terminal={isTerminalRunStatus(activeRun?.terminal_status)} />
         </>
       ) : runs ? (
         <p className="dashboard-panel empty-state panel-caption">No completed runs are available to explore.</p>

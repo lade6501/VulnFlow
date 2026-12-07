@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -197,20 +198,22 @@ class SupabaseStore:
 
     def __init__(self, config: SupabaseConfig) -> None:
         self.config = config
+        self._summary_schema_missing_until: float = 0.0
+        self._section_rpc_missing_until: float = 0.0
 
     @classmethod
     def from_env(cls) -> SupabaseStore | None:
         config = SupabaseConfig.from_env()
         return cls(config) if config else None
 
-    def _request(
+    def _request_raw(
         self,
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
         query: dict[str, str] | None = None,
         extra_headers: dict[str, str] | None = None,
-    ) -> Any:
+    ) -> tuple[Any, dict[str, str]]:
         url = f"{self.config.url}/rest/v1/{path.lstrip('/')}"
         if query:
             url = f"{url}?{urlencode(query)}"
@@ -234,15 +237,22 @@ class SupabaseStore:
         normalized_path = path.lstrip("/")
         max_attempts = (
             2
-            if method.upper() == "GET" or normalized_path == "rpc/vulnflow_save_checkpoint"
+            if method.upper() in {"GET", "HEAD"} or normalized_path == "rpc/vulnflow_save_checkpoint"
             else 1
         )
         raw = b""
+        resp_headers: dict[str, str] = {}
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
             try:
                 with urlopen(request, timeout=self.config.timeout_seconds) as response:
                     raw = response.read()
+                    raw_headers = getattr(response, "headers", None)
+                    resp_headers = (
+                        {k.lower(): v for k, v in raw_headers.items()}
+                        if raw_headers is not None
+                        else {}
+                    )
                 last_exc = None
                 break
             except HTTPError as exc:
@@ -263,11 +273,28 @@ class SupabaseStore:
         if last_exc is not None:
             raise SupabaseStoreError(f"Could not reach Supabase: {last_exc}") from last_exc
         if not raw:
-            return None
+            return None, resp_headers
         try:
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8")), resp_headers
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SupabaseStoreError("Supabase returned a non-JSON response") from exc
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        query: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
+        data, _ = self._request_raw(
+            method,
+            path,
+            payload=payload,
+            query=query,
+            extra_headers=extra_headers,
+        )
+        return data
 
     def _rpc(self, function_name: str, payload: dict[str, Any]) -> Any:
         return self._request(
@@ -451,6 +478,35 @@ class SupabaseStore:
             )
         return result
 
+    _RUN_SUMMARY_SELECT = (
+        "external_run_id,status,branch,execution_mode,ecosystem,exit_code,"
+        "findings_count,deduped_findings_count,root_cause_count,plans_count,"
+        "approved_count,pending_approval_count,fixes_applied,prs_count,prs_summary,"
+        "severity_summary,blocking_reason,reconcile_outcome,plan_lifecycles,has_report,"
+        "created_at,updated_at,"
+        "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug))"
+    )
+    _RUN_FALLBACK_SUMMARY_SELECT = (
+        "external_run_id,status,created_at,updated_at,"
+        "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+        "vulnflow_workflow_checkpoints(current_node,status,updated_at),"
+        "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status)"
+    )
+
+    @staticmethod
+    def _parse_content_range_total(headers: dict[str, str], fallback: int) -> int:
+        content_range = headers.get("content-range", "")
+        if "/" in content_range:
+            total_part = content_range.split("/", 1)[1].strip()
+            if total_part.isdigit():
+                return int(total_part)
+        return fallback
+
+    @staticmethod
+    def _sanitize_filter_term(value: str) -> str:
+        # Remove PostgREST filter delimiter characters to avoid filter syntax injection.
+        return re.sub(r"[(),*\\]", "", value.strip())
+
     def list_pending(self, repo_path: str | None = None) -> list[dict[str, Any]]:
         """List pending approvals for an organization, optionally scoped to a repository."""
         query = {
@@ -465,6 +521,121 @@ class SupabaseStore:
         if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
             raise SupabaseStoreError("Invalid pending approval list returned by Supabase")
         return result
+
+    def list_pending_summaries(self, repo_path: str | None = None) -> list[dict[str, Any]]:
+        """List lightweight pending approval summaries without diffs or rationale."""
+        query = {
+            "select": (
+                "organization_slug,repository_key,approval_request_id,approval_key,"
+                "plan_id,target_package,root_cause_id,target_version,current_version,"
+                "action,risk_tier,ecosystem,required_groups,satisfied_groups,run_id,created_at"
+            ),
+            "organization_slug": f"eq.{self._org_slug(repo_path, allow_explicit=bool(repo_path))}",
+            "order": "created_at.desc",
+        }
+        if repo_path:
+            query["repository_key"] = (
+                f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
+            )
+        try:
+            result = self._request("GET", "vulnflow_pending_approval_summaries", query=query)
+        except SupabaseStoreError:
+            # Fallback if view migration has not been applied yet; still select only summary cols.
+            fallback_query = {
+                "select": (
+                    "organization_slug,repository_key,approval_request_id,approval_key,"
+                    "plan_id,target_package,root_cause_id,target_version,action,risk_tier,"
+                    "required_groups,satisfied_groups,created_at"
+                ),
+                "organization_slug": query["organization_slug"],
+                "order": "created_at.desc",
+            }
+            if repo_path:
+                fallback_query["repository_key"] = query["repository_key"]
+            result = self._request("GET", "vulnflow_pending_approvals", query=fallback_query)
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise SupabaseStoreError("Invalid pending approval summary list returned by Supabase")
+        return result
+
+    def get_approval_detail(
+        self, plan_id: str, repo_path: str | None = None
+    ) -> dict[str, Any] | None:
+        """Fetch full approval details (diff, rationale, policy reason, decisions) for one plan."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        repo_key = self._repo_key(repo_path, allow_explicit=True) if repo_path else None
+        try:
+            result = self._rpc(
+                "vulnflow_get_approval_detail",
+                {
+                    "p_organization_slug": org_slug,
+                    "p_plan_id": plan_id,
+                    "p_repository_key": repo_key,
+                },
+            )
+            if isinstance(result, dict) and result.get("id"):
+                return result
+        except SupabaseStoreError:
+            pass
+        # Fallback to single-row query on vulnflow_pending_approvals
+        query = {
+            "organization_slug": f"eq.{org_slug}",
+            "plan_id": f"eq.{plan_id}",
+            "limit": "1",
+        }
+        if repo_key:
+            query["repository_key"] = f"eq.{repo_key}"
+        rows = self._request("GET", "vulnflow_pending_approvals", query=query)
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            rec = rows[0]
+            return {
+                "id": str(rec.get("plan_id") or plan_id),
+                "approvalRequestId": rec.get("approval_request_id"),
+                "repo": rec.get("repository_key") or repo_path or "workspace",
+                "targetPackage": rec.get("target_package") or rec.get("root_cause_id") or "unknown",
+                "currentVersion": rec.get("current_version") or "unknown",
+                "proposedVersion": rec.get("target_version") or "N/A",
+                "action": str(rec.get("action") or "BUMP").upper(),
+                "riskTier": str(rec.get("risk_tier") or "REVIEW").upper(),
+                "ecosystem": rec.get("ecosystem"),
+                "reason": rec.get("policy_reason") or "Requires human security review.",
+                "rationale": rec.get("rationale") or "",
+                "diff": rec.get("diff") or "",
+                "requiredGroups": rec.get("required_groups") or [],
+                "satisfiedGroups": rec.get("satisfied_groups") or [],
+                "decisions": [],
+                "createdAt": rec.get("created_at"),
+            }
+        return None
+
+    def count_pending_runs(self, repo_path: str | None = None) -> int:
+        """Return count of pending_approval runs without fetching checkpoint payloads."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        repo_key = self._repo_key(repo_path, allow_explicit=True) if repo_path else None
+        try:
+            result = self._rpc(
+                "vulnflow_count_pending_runs",
+                {"p_organization_slug": org_slug, "p_repository_key": repo_key},
+            )
+            if isinstance(result, int):
+                return max(0, result)
+        except SupabaseStoreError:
+            pass
+        query: dict[str, str] = {
+            "select": "external_run_id",
+            "status": "eq.pending_approval",
+            "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
+            "limit": "1",
+        }
+        if repo_key:
+            query["vulnflow_repositories.repository_key"] = f"eq.{repo_key}"
+        data, headers = self._request_raw(
+            "GET",
+            "vulnflow_runs",
+            query=query,
+            extra_headers={"Prefer": "count=exact"},
+        )
+        fallback_len = len(data) if isinstance(data, list) else 0
+        return self._parse_content_range_total(headers, fallback_len)
 
     @staticmethod
     def _parse_iso_ms(value: Any) -> float:
@@ -641,6 +812,19 @@ class SupabaseStore:
             )
 
         created_ms = cls._parse_iso_ms(row.get("created_at") or checkpoint.get("updated_at"))
+        updated_ms = cls._parse_iso_ms(row.get("updated_at") or checkpoint.get("updated_at") or row.get("created_at"))
+        severity_summary: dict[str, int] = {}
+        for f in evidence_snapshot.get("findings") or evidence_snapshot.get("deduped_findings") or []:
+            if isinstance(f, dict):
+                sev = str(f.get("severity") or "unknown").lower()
+                severity_summary[sev] = severity_summary.get(sev, 0) + 1
+        branch = None
+        if prs and isinstance(prs[0], dict):
+            branch = prs[0].get("branch")
+        if not branch:
+            branches = evidence_snapshot.get("created_branches") or []
+            if isinstance(branches, list) and branches:
+                branch = str(branches[0])
         return {
             "run_id": run_id,
             "terminal_status": terminal_status,
@@ -650,19 +834,311 @@ class SupabaseStore:
             "plans": plan_summaries,
             "exit_code": exit_code,
             "repo_path": effective_repo,
+            "branch": branch,
             "mode": evidence_snapshot.get("mode", "pr"),
+            "ecosystem": evidence_snapshot.get("ecosystem"),
             "findings_count": findings_count,
+            "deduped_findings_count": len(evidence_snapshot.get("deduped_findings") or []) or findings_count,
+            "root_cause_count": len(evidence_snapshot.get("root_cause_groups") or []),
             "plans_count": len(plans),
             "approved_count": len(approved_plans),
             "pending_count": len(pending_plans),
+            "fixes_applied": len(evidence_snapshot.get("patches") or []),
             "prs_count": len(prs),
             "prs": prs,
+            "severity_summary": severity_summary,
             "blocking_reason": evidence_snapshot.get("blocking_reason"),
+            "has_report": terminal_status not in {"queued", "running"},
             "created_at": created_ms,
+            "updated_at": updated_ms,
             "evidence_snapshot": evidence_snapshot,
         }
 
-    def list_runs(self, limit: int = 50, repo_path: str | None = None) -> list[dict[str, Any]]:
+    @classmethod
+    def _normalize_run_summary(cls, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Normalize a Supabase run row or summary view row without returning evidence_snapshot."""
+        run_id = str(row.get("external_run_id") or row.get("run_id") or "").strip()
+        if not run_id:
+            return None
+
+        repo_rel = row.get("vulnflow_repositories")
+        repo_key = str(row.get("repository_key") or "").strip()
+        if not repo_key and isinstance(repo_rel, dict):
+            repo_key = str(repo_rel.get("repository_key") or "").strip()
+
+        cp_raw = row.get("vulnflow_workflow_checkpoints")
+        checkpoint: dict[str, Any] = {}
+        if isinstance(cp_raw, dict):
+            checkpoint = cp_raw
+        elif isinstance(cp_raw, list) and cp_raw and isinstance(cp_raw[0], dict):
+            checkpoint = cp_raw[0]
+        cp_state_raw = checkpoint.get("state")
+        cp_state: dict[str, Any] = cp_state_raw if isinstance(cp_state_raw, dict) else {}
+
+        occ_raw = row.get("vulnflow_plan_occurrences")
+        occurrences = [item for item in occ_raw if isinstance(item, dict)] if isinstance(occ_raw, list) else []
+
+        terminal_status = str(
+            row.get("terminal_status")
+            or cp_state.get("terminal_status")
+            or checkpoint.get("status")
+            or row.get("status")
+            or "unknown"
+        )
+        raw_exit = row.get("exit_code")
+        if raw_exit is None:
+            raw_exit = cp_state.get("exit_code")
+        exit_code = (
+            None
+            if terminal_status in {"queued", "running"}
+            else (raw_exit if isinstance(raw_exit, int) else cls._infer_exit_code(terminal_status))
+        )
+        effective_repo = repo_key or str(cp_state.get("repo_path") or row.get("repo_path") or "workspace")
+
+        prs_raw = row.get("prs") if row.get("prs") is not None else row.get("prs_summary")
+        if prs_raw is None:
+            prs_raw = cp_state.get("pull_requests") or []
+        prs = [
+            {
+                k: pr.get(k)
+                for k in ("title", "branch", "pr_url", "status")
+                if pr.get(k) is not None
+            }
+            for pr in (prs_raw if isinstance(prs_raw, list) else [])
+            if isinstance(pr, dict)
+        ]
+
+        plan_lifecycles_raw = row.get("plan_lifecycles")
+        plan_lifecycles: dict[str, str] = (
+            dict(plan_lifecycles_raw) if isinstance(plan_lifecycles_raw, dict) else {}
+        )
+        if not plan_lifecycles:
+            for occ in occurrences:
+                pid = str(occ.get("external_plan_id") or "")
+                if pid:
+                    plan_lifecycles[pid] = str(occ.get("lifecycle_status") or "proposed")
+
+        if cp_state:
+            findings_list = [f for f in (cp_state.get("findings") or []) if isinstance(f, dict)]
+            deduped_list = [f for f in (cp_state.get("deduped_findings") or []) if isinstance(f, dict)]
+            plans_list = [p for p in (cp_state.get("plans") or []) if isinstance(p, dict)]
+            approved_list = [p for p in (cp_state.get("approved_plans") or []) if isinstance(p, dict)]
+            pending_list = [p for p in (cp_state.get("pending_approval_plans") or []) if isinstance(p, dict)]
+            severity_summary: dict[str, int] = {}
+            for f in findings_list or deduped_list:
+                sev = str(f.get("severity") or "unknown").lower()
+                severity_summary[sev] = severity_summary.get(sev, 0) + 1
+            findings_count = len(findings_list) or int(cp_state.get("findings_count") or 0)
+            deduped_count = len(deduped_list) or int(cp_state.get("deduped_findings_count") or findings_count)
+            root_cause_count = len(cp_state.get("root_cause_groups") or [])
+            plans_count = len(plans_list)
+            approved_count = len(approved_list)
+            pending_count = len(pending_list)
+            fixes_applied = len(cp_state.get("patches") or [])
+            prs_count = len(prs)
+            for p in plans_list:
+                pid = str(p.get("id") or "")
+                if pid and pid not in plan_lifecycles:
+                    plan_lifecycles[pid] = str(p.get("lifecycle_status") or "proposed")
+        else:
+            findings_count = int(row.get("findings_count") or 0)
+            deduped_count = int(row.get("deduped_findings_count") or findings_count)
+            root_cause_count = int(row.get("root_cause_count") or 0)
+            plans_count = int(row.get("plans_count") or len(occurrences))
+            approved_count = int(row.get("approved_count") or 0)
+            raw_pending = row.get("pending_count")
+            if raw_pending is None:
+                raw_pending = row.get("pending_approval_count")
+            pending_count = (
+                int(raw_pending)
+                if raw_pending is not None
+                else (len(occurrences) if terminal_status == "pending_approval" else 0)
+            )
+            fixes_applied = int(row.get("fixes_applied") or 0)
+            prs_count = int(row.get("prs_count") or len(prs))
+            sev_raw = row.get("severity_summary")
+            severity_summary = dict(sev_raw) if isinstance(sev_raw, dict) else {}
+
+        branch = row.get("branch")
+        if not branch and prs:
+            branch = prs[0].get("branch")
+        if not branch and cp_state:
+            branches = cp_state.get("created_branches") or []
+            if isinstance(branches, list) and branches:
+                branch = str(branches[0])
+
+        created_ms = cls._parse_iso_ms(row.get("created_at") or checkpoint.get("updated_at"))
+        updated_ms = cls._parse_iso_ms(row.get("updated_at") or checkpoint.get("updated_at") or row.get("created_at"))
+        has_report = row.get("has_report")
+        if has_report is None:
+            has_report = terminal_status not in {"queued", "running"}
+
+        return {
+            "run_id": run_id,
+            "repo_path": effective_repo,
+            "branch": branch,
+            "terminal_status": terminal_status,
+            "exit_code": exit_code,
+            "mode": row.get("mode") or row.get("execution_mode") or cp_state.get("mode") or "pr",
+            "ecosystem": row.get("ecosystem") or cp_state.get("ecosystem"),
+            "findings_count": findings_count,
+            "deduped_findings_count": deduped_count,
+            "root_cause_count": root_cause_count,
+            "plans_count": plans_count,
+            "approved_count": approved_count,
+            "pending_count": pending_count,
+            "fixes_applied": fixes_applied,
+            "prs_count": prs_count,
+            "prs": prs,
+            "severity_summary": severity_summary,
+            "blocking_reason": row.get("blocking_reason") or cp_state.get("blocking_reason"),
+            "reconcile_outcome": row.get("reconcile_outcome") or cp_state.get("reconcile_outcome"),
+            "plan_lifecycles": plan_lifecycles,
+            "has_report": bool(has_report),
+            "created_at": created_ms,
+            "updated_at": updated_ms,
+        }
+
+    @staticmethod
+    def _apply_status_filter(query: dict[str, str], status: str | None, *, status_col: str = "status") -> None:
+        if not status or status.lower() == "all":
+            return
+        norm = status.strip().lower()
+        mapping = {
+            "completed": "in.(completed,verified)",
+            "verified": "eq.verified",
+            "pending_approval": "eq.pending_approval",
+            "awaiting_review": "eq.pending_approval",
+            "blocked": "in.(blocked,blocked_policy)",
+            "active": "in.(queued,running)",
+            "failed": "in.(failed,error,failed_verification)",
+            "failed_verification": "eq.failed_verification",
+        }
+        if norm in mapping:
+            query[status_col] = mapping[norm]
+        elif re.fullmatch(r"[a-z0-9_]+", norm):
+            query[status_col] = f"eq.{norm}"
+
+    def list_runs_paginated(
+        self,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+        repo_path: str | None = None,
+        repo_filter: str | None = None,
+        status: str | None = None,
+        query_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one paginated slice of lightweight run summaries with server-side filtering and total count."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        safe_limit = min(max(1, limit), 100)
+        safe_offset = max(0, offset)
+        clean_query = self._sanitize_filter_term(query_text or "")
+        clean_repo_filter = self._sanitize_filter_term(repo_filter or "")
+        summary_schema_available = time.monotonic() >= self._summary_schema_missing_until
+
+        if summary_schema_available and (clean_query or clean_repo_filter):
+            view_query: dict[str, str] = {
+                "select": (
+                    "organization_slug,repository_key,run_id,terminal_status,branch,mode,"
+                    "ecosystem,exit_code,findings_count,deduped_findings_count,root_cause_count,"
+                    "plans_count,approved_count,pending_count,fixes_applied,prs_count,prs,"
+                    "severity_summary,blocking_reason,reconcile_outcome,plan_lifecycles,"
+                    "has_report,created_at,updated_at"
+                ),
+                "organization_slug": f"eq.{org_slug}",
+                "order": "updated_at.desc,created_at.desc",
+                "limit": str(safe_limit),
+                "offset": str(safe_offset),
+            }
+            if repo_path:
+                view_query["repository_key"] = f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
+            elif clean_repo_filter:
+                view_query["repository_key"] = f"ilike.*{clean_repo_filter}*"
+            self._apply_status_filter(view_query, status, status_col="terminal_status")
+            if clean_query:
+                view_query["or"] = (
+                    f"(run_id.ilike.*{clean_query}*,repository_key.ilike.*{clean_query}*,branch.ilike.*{clean_query}*)"
+                )
+            try:
+                raw_rows, headers = self._request_raw(
+                    "GET",
+                    "vulnflow_run_summaries",
+                    query=view_query,
+                    extra_headers={"Prefer": "count=exact"},
+                )
+                if isinstance(raw_rows, list):
+                    runs = [
+                        item
+                        for row in raw_rows
+                        if isinstance(row, dict) and (item := self._normalize_run_summary(row)) is not None
+                    ]
+                    total = self._parse_content_range_total(headers, len(runs) + safe_offset)
+                    return {"runs": runs, "total": total}
+            except SupabaseStoreError as exc:
+                self._summary_schema_missing_until = time.monotonic() + 300.0
+                logger.warning(
+                    "vulnflow_run_summaries query unavailable (%s); apply migration 202612070001_run_summaries_and_realtime.sql",
+                    exc,
+                )
+
+        base_query: dict[str, str] = {
+            "select": self._RUN_SUMMARY_SELECT if summary_schema_available else self._RUN_FALLBACK_SUMMARY_SELECT,
+            "vulnflow_repositories.vulnflow_organizations.slug": f"eq.{org_slug}",
+            "order": "updated_at.desc,created_at.desc",
+            "limit": str(safe_limit),
+            "offset": str(safe_offset),
+        }
+        if repo_path:
+            base_query["vulnflow_repositories.repository_key"] = (
+                f"eq.{self._repo_key(repo_path, allow_explicit=True)}"
+            )
+        elif clean_repo_filter:
+            base_query["vulnflow_repositories.repository_key"] = f"ilike.*{clean_repo_filter}*"
+        self._apply_status_filter(base_query, status, status_col="status")
+        if clean_query:
+            base_query["external_run_id"] = f"ilike.*{clean_query}*"
+
+        try:
+            raw_rows, headers = self._request_raw(
+                "GET",
+                "vulnflow_runs",
+                query=base_query,
+                extra_headers={"Prefer": "count=exact"},
+            )
+        except SupabaseStoreError as exc:
+            if not summary_schema_available:
+                raise
+            self._summary_schema_missing_until = time.monotonic() + 300.0
+            logger.warning(
+                "Summary column select unavailable (%s); using fallback select. Apply migration 202612070001_run_summaries_and_realtime.sql",
+                exc,
+            )
+            fallback_query = {**base_query, "select": self._RUN_FALLBACK_SUMMARY_SELECT}
+            raw_rows, headers = self._request_raw(
+                "GET",
+                "vulnflow_runs",
+                query=fallback_query,
+                extra_headers={"Prefer": "count=exact"},
+            )
+
+        if not isinstance(raw_rows, list):
+            raise SupabaseStoreError("Invalid run list returned by Supabase")
+        runs = [
+            item
+            for row in raw_rows
+            if isinstance(row, dict) and (item := self._normalize_run_summary(row)) is not None
+        ]
+        total = self._parse_content_range_total(headers, len(runs) + safe_offset)
+        return {"runs": runs, "total": total}
+
+    def list_runs(
+        self,
+        limit: int = 20,
+        repo_path: str | None = None,
+        *,
+        include_evidence: bool = False,
+    ) -> list[dict[str, Any]]:
         """List runs stored in Supabase for the configured organization."""
         org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
         target_limit = max(1, limit)
@@ -695,31 +1171,104 @@ class SupabaseStore:
                 offset += len(batch)
             return collected
 
-        full_select = (
-            "external_run_id,status,created_at,updated_at,"
-            "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
-            "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
-            "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status)"
-        )
-        lightweight_select = (
-            "external_run_id,status,created_at,updated_at,"
-            "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
-            "vulnflow_workflow_checkpoints(current_node,status,updated_at),"
-            "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status,plan_snapshot)"
-        )
+        if include_evidence:
+            full_select = (
+                "external_run_id,status,created_at,updated_at,"
+                "vulnflow_repositories!inner(repository_key,vulnflow_organizations!inner(slug)),"
+                "vulnflow_workflow_checkpoints(current_node,status,state,updated_at),"
+                "vulnflow_plan_occurrences(external_plan_id,plan_key,lifecycle_status)"
+            )
+            try:
+                raw_rows = _fetch_rows(full_select)
+            except SupabaseStoreError as exc:
+                logger.warning("Full Supabase run list failed (%s); retrying summary query", exc)
+                raw_rows = _fetch_rows(self._RUN_FALLBACK_SUMMARY_SELECT)
+            runs: list[dict[str, Any]] = []
+            for row in raw_rows:
+                normalized = self._normalize_run_row(row)
+                if normalized is not None:
+                    runs.append(normalized)
+            return runs
 
         try:
-            raw_rows = _fetch_rows(full_select)
+            raw_rows = _fetch_rows(self._RUN_SUMMARY_SELECT)
         except SupabaseStoreError as exc:
-            logger.warning("Full Supabase run list failed (%s); retrying lightweight query", exc)
-            raw_rows = _fetch_rows(lightweight_select)
+            logger.warning("Summary Supabase run list failed (%s); retrying fallback summary query", exc)
+            raw_rows = _fetch_rows(self._RUN_FALLBACK_SUMMARY_SELECT)
 
-        runs: list[dict[str, Any]] = []
+        runs = []
         for row in raw_rows:
-            normalized = self._normalize_run_row(row)
+            normalized = self._normalize_run_summary(row)
             if normalized is not None:
                 runs.append(normalized)
         return runs
+
+    def get_metrics_runs(self, limit: int = 500, repo_path: str | None = None) -> list[dict[str, Any]]:
+        """Fetch lightweight metrics-projected run payloads without raw findings or patch diffs."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        try:
+            result = self._rpc(
+                "vulnflow_get_metrics_runs",
+                {"p_organization_slug": org_slug, "p_limit": min(max(1, limit), 5000)},
+            )
+            if isinstance(result, list):
+                return [item for item in result if isinstance(item, dict)]
+        except SupabaseStoreError as exc:
+            logger.warning("vulnflow_get_metrics_runs RPC unavailable (%s); falling back", exc)
+        return self.list_runs(limit=limit, repo_path=repo_path, include_evidence=True)
+
+    def get_run_section(
+        self,
+        run_id: str,
+        section: str,
+        *,
+        offset: int = 0,
+        limit: int = 10,
+        severity: str | None = None,
+        repo_path: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a single on-demand section slice of a run directly from Supabase."""
+        org_slug = self._org_slug(repo_path, allow_explicit=bool(repo_path))
+        if time.monotonic() >= self._section_rpc_missing_until:
+            try:
+                result = self._rpc(
+                    "vulnflow_get_run_section",
+                    {
+                        "p_organization_slug": org_slug,
+                        "p_run_id": run_id,
+                        "p_section": section,
+                        "p_offset": max(0, offset),
+                        "p_limit": min(max(1, limit), 200),
+                        "p_severity": severity or None,
+                    },
+                )
+                if isinstance(result, dict):
+                    if section == "overview":
+                        for ts_field in ("created_at", "updated_at"):
+                            if isinstance(result.get(ts_field), str):
+                                result[ts_field] = self._parse_iso_ms(result[ts_field])
+                    return result
+                if result is None:
+                    return None
+            except SupabaseStoreError as exc:
+                self._section_rpc_missing_until = time.monotonic() + 300.0
+                logger.warning(
+                    "vulnflow_get_run_section RPC unavailable (%s); using get_run fallback. Apply migration 202612070001_run_summaries_and_realtime.sql",
+                    exc,
+                )
+
+        run_data = self.get_run(run_id, repo_path=repo_path)
+        if run_data is None:
+            return None
+        from vulnflow.store.run_store import slice_run_section
+
+        return slice_run_section(
+            run_data,
+            section,
+            offset=offset,
+            limit=limit,
+            severity=severity,
+        )
 
     def get_run(self, run_id: str, repo_path: str | None = None) -> dict[str, Any] | None:
         """Fetch a single run and its checkpoint snapshot from Supabase by external_run_id."""

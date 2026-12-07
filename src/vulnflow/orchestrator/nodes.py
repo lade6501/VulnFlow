@@ -24,6 +24,7 @@ from vulnflow.agents.planner import default_planner_agent
 from vulnflow.agents.rootcause import default_rootcause_agent
 from vulnflow.agents.secrets import default_secrets_agent
 from vulnflow.agents.verifier import default_verifier_agent
+from vulnflow.config import settings
 from vulnflow.contracts.finding import Finding, FindingType
 from vulnflow.contracts.policy import PolicyStatus
 from vulnflow.contracts.remediation_plan import (
@@ -53,7 +54,9 @@ from vulnflow.orchestrator.approval import (
 from vulnflow.orchestrator.identity import (
     assign_plan_identity,
     build_pr_marker,
+    derive_branch_name,
     infer_plan_ecosystem,
+    parse_pr_markers,
     resolve_repo_id,
 )
 from vulnflow.orchestrator.reconcile import NON_ACTIONABLE_OUTCOMES, is_patchable_plan
@@ -125,8 +128,14 @@ def _organization_graph_enabled() -> bool:
 
 def _load_recent_runs_for_planning(limit: int = 25) -> list[dict[str, Any]]:
     """Fetch bounded historical runs once for optional planning RAG context."""
+    import inspect
+
     try:
-        return default_run_store.list_runs(limit=limit)
+        fn = default_run_store.list_runs
+        sig = inspect.signature(fn)
+        if "include_evidence" in sig.parameters:
+            return fn(limit=limit, include_evidence=True)
+        return fn(limit=limit)
     except SupabaseStoreError as exc:
         logger.warning("Skipping historical plan outcomes lookup: %s", exc)
         return []
@@ -520,6 +529,51 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
         return state
 
 
+def _has_verified_open_pr_for_plan(
+    state: VulnFlowState,
+    plan: RemediationPlan,
+    pr_number: Any,
+    pr_cache: dict[int, dict[str, Any]],
+) -> bool:
+    """Confirm a recorded applied PR is still open on GitHub and covers this plan."""
+    try:
+        resolved_num = int(pr_number)
+    except (TypeError, ValueError):
+        return False
+
+    if resolved_num not in pr_cache:
+        pr_cache[resolved_num] = git_server.pr_get(
+            pr_number=resolved_num,
+            repo_dir=state.repo_path,
+        )
+    pr_res = pr_cache[resolved_num]
+    status = pr_res.get("status")
+    if status == "unconfigured":
+        return True
+    if status != "ok":
+        return False
+
+    pr = pr_res.get("pr")
+    if not isinstance(pr, dict):
+        return False
+    if pr.get("merged") or pr.get("merged_at"):
+        return False
+    if str(pr.get("state") or "").lower() != "open":
+        return False
+
+    plan_key = getattr(plan, "plan_key", None)
+    markers = parse_pr_markers(pr.get("body"))
+    if markers:
+        if plan_key:
+            return any(m.get("plan_key") == plan_key for m in markers)
+        return True
+
+    head_ref = pr.get("head_ref")
+    if head_ref and plan.branch_name and head_ref != plan.branch_name:
+        return False
+    return True
+
+
 def approve_node(state: VulnFlowState) -> VulnFlowState:
     """Process approval gates based on assigned risk tiers and human authorizations."""
     state.current_node = "approve"
@@ -530,6 +584,7 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
         rejected: list[RemediationPlan] = []
         pending_review: list[RemediationPlan] = []
         newly_requested: list[RemediationPlan] = []
+        pr_lookup_cache: dict[int, dict[str, Any]] = {}
 
         for p in state.plans:
             if p.reconcile_outcome in NON_ACTIONABLE_OUTCOMES:
@@ -558,10 +613,16 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
             ):
                 applied_pr_num = approval_result.get("applied_pr_number") if isinstance(approval_result, dict) else None
                 applied_pr_url = approval_result.get("applied_pr_url") if isinstance(approval_result, dict) else None
-                if applied_pr_num and p.reconcile_outcome not in {
-                    ReconcileOutcome.UPDATED.value,
-                    ReconcileOutcome.RESUMED.value,
-                }:
+                if (
+                    applied_pr_num
+                    and p.reconcile_outcome not in {
+                        ReconcileOutcome.UPDATED.value,
+                        ReconcileOutcome.RESUMED.value,
+                    }
+                    and _has_verified_open_pr_for_plan(
+                        state, p, applied_pr_num, pr_lookup_cache
+                    )
+                ):
                     p.reconcile_outcome = ReconcileOutcome.UNCHANGED.value
                     p.existing_pr_number = applied_pr_num
                     p.existing_pr_url = applied_pr_url
@@ -575,6 +636,9 @@ def approve_node(state: VulnFlowState) -> VulnFlowState:
                         reason="Approved plan already has an open PR",
                     )
                     continue
+                if applied_pr_num:
+                    p.existing_pr_number = None
+                    p.existing_pr_url = None
                 approved.append(p)
                 manually_approved.append(p)
                 p.requires_approval = False
@@ -997,15 +1061,21 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 return True
             return git_server.git_has_branch(branch, worktree)
 
-        # Group dependency plans by reconciled branch, or by ecosystem when run standalone
+        # Group dependency plans by reconciled branch, or keep isolated per-plan branches
         dep_branch_groups: dict[str, list[RemediationPlan]] = {}
         unbranched_by_eco: dict[str, list[RemediationPlan]] = {}
         for p in dep_plans:
             if p.branch_name:
                 dep_branch_groups.setdefault(p.branch_name, []).append(p)
-            else:
+            elif settings.reconcile.campaign_batching:
                 eco = infer_plan_ecosystem(p, state.ecosystem)
                 unbranched_by_eco.setdefault(eco, []).append(p)
+            else:
+                if p.plan_key:
+                    b_name = derive_branch_name(p.plan_key, p.root_cause_id)
+                else:
+                    b_name = f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('PKG-', '')}"
+                dep_branch_groups.setdefault(b_name, []).append(p)
 
         multi_eco_campaigns = sum(1 for pls in unbranched_by_eco.values() if len(pls) > 1)
         for eco, eco_plans in unbranched_by_eco.items():

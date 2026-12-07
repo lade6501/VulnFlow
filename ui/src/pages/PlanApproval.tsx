@@ -3,8 +3,10 @@ ui/src/pages/PlanApproval.tsx
 Page presenting proposed remediation plans for human review, verification diffs, and sign-off.
 */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQueries, useQuery } from '@tanstack/react-query';
 import {
+  fetchApprovalDetail,
   fetchAuthSession,
   getSsoLoginUrl,
   logoutSsoSession,
@@ -12,15 +14,17 @@ import {
   submitPlanApproval,
   verifyEmailOtp,
   type ApprovalQueue,
-  type AuthSessionState,
   type PendingApprovalItem,
 } from '../api/client';
-import { PageHeader, RefreshButton } from '../components/Dashboard';
+import { queryKeys } from '../api/queryClient';
+import { PageHeader, PaginationBar, RefreshButton } from '../components/Dashboard';
 import {
   IconCheck,
   IconAlertTriangle,
   IconShieldCheck,
   IconCheckCircle,
+  IconChevronDown,
+  IconArrowUp,
 } from '../components/Icons';
 
 interface PlanApprovalProps {
@@ -31,42 +35,183 @@ interface PlanApprovalProps {
   onDecisionRecorded: () => Promise<void>;
 }
 
+const ECOSYSTEM_ORDER = ['npm', 'python', 'java', 'go', 'cargo', 'ruby', 'nuget', 'secrets', 'other'] as const;
+const ECOSYSTEM_LABELS: Record<string, string> = {
+  npm: 'npm',
+  python: 'Python',
+  java: 'Java',
+  go: 'Go',
+  cargo: 'Cargo',
+  ruby: 'Ruby',
+  nuget: 'NuGet',
+  secrets: 'Secrets',
+  other: 'Other',
+};
+
+function resolveEcosystem(plan: PendingApprovalItem): string {
+  const candidates = [plan.ecosystem, plan.targetPackage];
+  for (const raw of candidates) {
+    const val = (raw || '').trim().toLowerCase();
+    if (!val) continue;
+    if (val === 'npm' || val === 'node' || val.startsWith('npm:') || val.startsWith('node:')) return 'npm';
+    if (val === 'python' || val === 'pip' || val === 'pypi' || val.startsWith('pip:') || val.startsWith('pypi:') || val.startsWith('python:')) return 'python';
+    if (val === 'java' || val === 'maven' || val === 'gradle' || val.startsWith('maven:') || val.startsWith('gradle:') || val.startsWith('java:')) return 'java';
+    if (val === 'go' || val === 'golang' || val.startsWith('go:') || val.startsWith('golang:')) return 'go';
+    if (val === 'cargo' || val === 'rust' || val.startsWith('cargo:') || val.startsWith('rust:')) return 'cargo';
+    if (val === 'ruby' || val === 'gem' || val === 'rubygems' || val === 'bundler' || val.startsWith('gem:') || val.startsWith('rubygems:') || val.startsWith('bundler:') || val.startsWith('ruby:')) return 'ruby';
+    if (val === 'nuget' || val === 'dotnet' || val.startsWith('nuget:') || val.startsWith('dotnet:')) return 'nuget';
+    if (val === 'secrets' || val === 'secret' || val.startsWith('secret:')) return 'secrets';
+  }
+  return plan.action === 'ROTATE' ? 'secrets' : 'other';
+}
+
+function ecosystemLabel(key: string): string {
+  return ECOSYSTEM_LABELS[key] || key.toUpperCase();
+}
+
+function parseCreatedAtMs(createdAt?: string): number {
+  if (!createdAt) return 0;
+  const parsed = Date.parse(createdAt);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function formatApprovalDate(createdAt?: string): string {
+  const ms = parseCreatedAtMs(createdAt);
+  if (!ms) return 'Date unavailable';
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(ms));
+}
+
 export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, failed, onRefresh, onDecisionRecorded }) => {
   const { plans, supabase_status, organization_slug, recorded_pending_runs = 0 } = queue ?? { plans: [] };
   const loading = !queue && !failed;
   const unavailable = failed || supabase_status === 'unavailable';
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'danger' } | null>(null);
   const [selectedGroups, setSelectedGroups] = useState<Record<string, string>>({});
+  const [decisionMessages, setDecisionMessages] = useState<Record<string, string>>({});
+  const [messageErrors, setMessageErrors] = useState<Record<string, string>>({});
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [ecosystemFilter, setEcosystemFilter] = useState<string>('all');
+  const [approvalPage, setApprovalPage] = useState(1);
+  const APPROVAL_PAGE_SIZE = 10;
+  const [showGoToTop, setShowGoToTop] = useState(false);
   const [apiToken, setApiToken] = useState('');
   const [repoOverride, setRepoOverride] = useState('');
-  const [authSession, setAuthSession] = useState<AuthSessionState | null>(null);
   const [otpEmail, setOtpEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
-  const loadSession = async () => {
-    try {
-      setAuthSession(await fetchAuthSession());
-    } catch {
-      setAuthSession(null);
+  const authSessionQuery = useQuery({
+    queryKey: queryKeys.auth.session(),
+    queryFn: ({ signal }) => fetchAuthSession(signal),
+    staleTime: 60_000,
+  });
+  const authSession = authSessionQuery.data ?? null;
+
+  const sortedPlans = useMemo(
+    () => [...plans].sort((a, b) => parseCreatedAtMs(b.createdAt) - parseCreatedAtMs(a.createdAt)),
+    [plans],
+  );
+
+  const ecosystemCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const plan of sortedPlans) {
+      const eco = resolveEcosystem(plan);
+      counts[eco] = (counts[eco] || 0) + 1;
     }
+    return counts;
+  }, [sortedPlans]);
+
+  const availableEcosystems = useMemo(
+    () => Object.keys(ecosystemCounts).sort((a, b) => {
+      const ia = ECOSYSTEM_ORDER.indexOf(a as (typeof ECOSYSTEM_ORDER)[number]);
+      const ib = ECOSYSTEM_ORDER.indexOf(b as (typeof ECOSYSTEM_ORDER)[number]);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    }),
+    [ecosystemCounts],
+  );
+
+  const activeEcosystem = ecosystemFilter !== 'all' && !ecosystemCounts[ecosystemFilter]
+    ? 'all'
+    : ecosystemFilter;
+
+  const filteredPlans = useMemo(
+    () => (activeEcosystem === 'all'
+      ? sortedPlans
+      : sortedPlans.filter((plan) => resolveEcosystem(plan) === activeEcosystem)),
+    [sortedPlans, activeEcosystem],
+  );
+
+  const totalApprovalPages = Math.max(1, Math.ceil(filteredPlans.length / APPROVAL_PAGE_SIZE));
+  const safeApprovalPage = Math.min(approvalPage, totalApprovalPages);
+  const pagedPlans = useMemo(
+    () => filteredPlans.slice((safeApprovalPage - 1) * APPROVAL_PAGE_SIZE, safeApprovalPage * APPROVAL_PAGE_SIZE),
+    [filteredPlans, safeApprovalPage],
+  );
+
+  const detailQueries = useQueries({
+    queries: pagedPlans.map((plan) => ({
+      queryKey: queryKeys.approvals.detail(plan.id, plan.repo),
+      queryFn: ({ signal }: { signal: AbortSignal }) => fetchApprovalDetail(plan.id, plan.repo, signal),
+      enabled: Boolean(expandedIds[plan.id]),
+      staleTime: 60_000,
+    })),
+  });
+
+  const allExpanded = pagedPlans.length > 0 && pagedPlans.every((plan) => Boolean(expandedIds[plan.id]));
+
+  const toggleExpand = (plan: PendingApprovalItem) => {
+    setExpandedIds((prev) => ({ ...prev, [plan.id]: !prev[plan.id] }));
+  };
+
+  const toggleExpandAll = () => {
+    const nextValue = !allExpanded;
+    setExpandedIds((prev) => {
+      const updated = { ...prev };
+      for (const plan of pagedPlans) {
+        updated[plan.id] = nextValue;
+      }
+      return updated;
+    });
   };
 
   useEffect(() => {
-    let active = true;
-    fetchAuthSession().then(
-      (session) => {
-        if (active) setAuthSession(session);
-      },
-      () => {
-        if (active) setAuthSession(null);
-      },
-    );
-    return () => {
-      active = false;
-    };
+    const onScroll = () => setShowGoToTop(window.scrollY > 240);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
   }, []);
+
+  const loadSession = async () => {
+    await authSessionQuery.refetch();
+  };
+
+  const decisionMutation = useMutation({
+    mutationFn: (vars: {
+      planId: string;
+      approved: boolean;
+      reviewer: string;
+      reason: string;
+      reviewerGroup: string;
+      repoPath?: string;
+      apiToken?: string;
+    }) =>
+      submitPlanApproval(
+        vars.planId,
+        vars.approved,
+        vars.reviewer,
+        vars.reason,
+        vars.reviewerGroup,
+        vars.repoPath,
+        vars.apiToken,
+      ),
+  });
 
   useEffect(() => {
     if (!message) return undefined;
@@ -102,24 +247,31 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   };
 
   const handleDecision = async (plan: PendingApprovalItem, approved: boolean) => {
+    const reason = (decisionMessages[plan.id] || '').trim();
+    if (!reason) {
+      setExpandedIds((prev) => ({ ...prev, [plan.id]: true }));
+      setMessageErrors((prev) => ({
+        ...prev,
+        [plan.id]: `Please enter a ${approved ? 'approval' : 'rejection'} message before submitting.`,
+      }));
+      return;
+    }
+
     const outstandingGroups = (plan.requiredGroups || ['security']).filter(
       (group) => !(plan.satisfiedGroups || []).includes(group),
     );
     const reviewerGroup = selectedGroups[plan.id] || outstandingGroups[0] || 'security';
-    const reason = approved
-      ? 'Authorized via VulnFlow Control Plane'
-      : 'Rejected by security reviewer';
     setSubmittingId(plan.id);
     try {
-      const result = await submitPlanApproval(
-        plan.id,
+      const result = await decisionMutation.mutateAsync({
+        planId: plan.id,
         approved,
-        authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
+        reviewer: authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
         reason,
         reviewerGroup,
-        repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
-        apiToken.trim(),
-      );
+        repoPath: repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
+        apiToken: apiToken.trim(),
+      });
 
       setMessage({
         text: result.status === 'unauthorized'
@@ -127,7 +279,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
           : result.status === 'forbidden'
             ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
           : !result.ok
-          ? `Decision for ${plan.id} could not be recorded.`
+          ? (result.error || `Decision for ${plan.id} could not be recorded.`)
           : result.status === 'pending'
             ? `${reviewerGroup} approval recorded for ${plan.id}; additional groups are still pending.`
             : approved
@@ -135,7 +287,19 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
               : `Plan ${plan.id} rejected. Policy block enforced.`,
         type: result.ok ? 'success' : 'danger',
       });
-      if (result.ok) await onDecisionRecorded();
+      if (result.ok) {
+        setDecisionMessages((prev) => {
+          const next = { ...prev };
+          delete next[plan.id];
+          return next;
+        });
+        setMessageErrors((prev) => {
+          const next = { ...prev };
+          delete next[plan.id];
+          return next;
+        });
+        await onDecisionRecorded();
+      }
     } finally {
       setSubmittingId(null);
     }
@@ -274,103 +438,269 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         </div>
       ) : (
         <section className="space-y-4" aria-label="Plans awaiting review">
-          <h2 className="panel-title">{plans.length} {plans.length === 1 ? 'plan' : 'plans'} awaiting review</h2>
-          {plans.map((p) => (
-            <article
-              key={p.approvalRequestId ?? `${p.repo}:${p.id}`}
-              className="dashboard-panel panel-body space-y-4"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="status-pill">
-                      {p.action}
-                    </span>
-                    <h3 className="panel-title font-mono wrap-anywhere">
-                      {p.targetPackage}
-                    </h3>
-                    <span className="panel-caption">
-                      {p.currentVersion} &rarr; {p.proposedVersion}
-                    </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="panel-title">
+                {filteredPlans.length === sortedPlans.length
+                  ? `${sortedPlans.length} ${sortedPlans.length === 1 ? 'plan' : 'plans'} awaiting review`
+                  : `Showing ${filteredPlans.length} of ${sortedPlans.length} plans awaiting review`}
+              </h2>
+              <p className="panel-caption">Sorted by latest approval request first.</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="table-filters" role="group" aria-label="Filter approvals by ecosystem">
+                <button
+                  type="button"
+                  className="table-filter"
+                  aria-pressed={activeEcosystem === 'all'}
+                  onClick={() => {
+                    setEcosystemFilter('all');
+                    setApprovalPage(1);
+                  }}
+                >
+                  All ({sortedPlans.length})
+                </button>
+                {availableEcosystems.map((eco) => (
+                  <button
+                    key={eco}
+                    type="button"
+                    className="table-filter"
+                    aria-pressed={activeEcosystem === eco}
+                    onClick={() => {
+                      setEcosystemFilter(eco);
+                      setApprovalPage(1);
+                    }}
+                  >
+                    {ecosystemLabel(eco)} ({ecosystemCounts[eco]})
+                  </button>
+                ))}
+              </div>
+              {pagedPlans.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleExpandAll}
+                  className="dashboard-button text-xs min-h-[34px] py-1.5 px-3"
+                >
+                  {allExpanded ? 'Collapse all' : 'Expand all'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {pagedPlans.map((p, index) => {
+            const eco = resolveEcosystem(p);
+            const isExpanded = Boolean(expandedIds[p.id]);
+            const detailsId = `approval-details-${p.id}`;
+            const messageId = `approval-message-${p.id}`;
+            const currentMessage = decisionMessages[p.id] || '';
+            const messageError = messageErrors[p.id];
+            const formattedDate = formatApprovalDate(p.createdAt);
+            const detailQuery = detailQueries[index];
+            const detail = detailQuery?.data;
+            const detailLoading = Boolean(detailQuery?.isPending);
+            const detailError = Boolean(detailQuery?.isError);
+            const effectiveReason = detail?.reason ?? p.reason;
+            const effectiveRationale = detail?.rationale ?? p.rationale;
+            const effectiveDiff = detail?.diff ?? p.diff;
+
+            return (
+              <article
+                key={p.approvalRequestId ?? `${p.repo}:${p.id}`}
+                className="dashboard-panel panel-body space-y-4"
+              >
+                <button
+                  type="button"
+                  className="approval-toggle"
+                  aria-expanded={isExpanded}
+                  aria-controls={detailsId}
+                  onClick={() => toggleExpand(p)}
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="status-pill">
+                        {p.action}
+                      </span>
+                      <span className="status-pill" data-tone="blue">
+                        {ecosystemLabel(eco)}
+                      </span>
+                      <h3 className="panel-title font-mono wrap-anywhere">
+                        {p.targetPackage}
+                      </h3>
+                      <span className="panel-caption">
+                        {p.currentVersion} &rarr; {p.proposedVersion}
+                      </span>
+                    </div>
+                    <p className="panel-caption font-mono mt-1 wrap-anywhere">
+                      {p.repo} <span aria-hidden="true">·</span> {p.id}{' '}
+                      <span aria-hidden="true">·</span>{' '}
+                      <time dateTime={p.createdAt || undefined} title={p.createdAt || undefined}>
+                        {formattedDate}
+                      </time>
+                    </p>
                   </div>
-                  <p className="panel-caption font-mono mt-1 wrap-anywhere">
-                    {p.repo} <span aria-hidden="true">·</span> {p.id}
-                  </p>
-                </div>
 
-                <span className="status-pill" data-tone="amber">
-                  <span className="status-dot" /> {p.riskTier} tier
-                </span>
-              </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="status-pill" data-tone="amber">
+                      <span className="status-dot" /> {p.riskTier} tier
+                    </span>
+                    <IconChevronDown
+                      className="size-4 approval-chevron"
+                      data-expanded={isExpanded}
+                      aria-hidden="true"
+                    />
+                  </div>
+                </button>
 
-              <div className="grid gap-3 md:grid-cols-2">
-                <div className="evidence-block">
-                  <h4 className="text-sm font-semibold mb-1">Why this needs review</h4>
-                  <p className="panel-caption">{p.reason}</p>
-                </div>
-                <div className="evidence-block">
-                  <h4 className="text-sm font-semibold mb-1">Remediation rationale</h4>
-                  <p className="panel-caption">{p.rationale || 'No rationale recorded.'}</p>
-                </div>
-              </div>
+                {isExpanded && (
+                  <div id={detailsId} className="space-y-4 pt-1">
+                    {detailLoading && !detail ? (
+                      <p className="panel-caption" role="status">Loading approval details and proposed diff…</p>
+                    ) : detailError && !detail ? (
+                      <div className="dashboard-notice flex items-center justify-between gap-2" data-tone="red">
+                        <span>Could not load approval details for {p.id}.</span>
+                        <button
+                          type="button"
+                          className="dashboard-button text-xs min-h-[30px] py-1 px-2.5"
+                          onClick={() => void detailQuery?.refetch()}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid gap-3 md:grid-cols-2">
+                          <div className="evidence-block">
+                            <h4 className="text-sm font-semibold mb-1">Why this needs review</h4>
+                            <p className="panel-caption">{effectiveReason || 'Requires human security review.'}</p>
+                          </div>
+                          <div className="evidence-block">
+                            <h4 className="text-sm font-semibold mb-1">Remediation rationale</h4>
+                            <p className="panel-caption">{effectiveRationale || 'No rationale recorded.'}</p>
+                          </div>
+                        </div>
 
-              <div>
-                <h4 className="text-sm font-semibold mb-2">Proposed diff</h4>
-                {p.diff ? (
-                  <pre className="bg-slate-950 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg overflow-x-auto shadow-inner leading-relaxed">
-                    {p.diff}
-                  </pre>
-                ) : (
-                  <p className="panel-caption evidence-block">
-                    {p.action === 'EXCEPTION'
-                      ? 'No automated code patch applies to an exception plan; approving records an exception instead of opening a PR.'
-                      : 'No diff has been generated yet.'}
-                  </p>
+                        <div>
+                          <h4 className="text-sm font-semibold mb-2">Proposed diff</h4>
+                          {effectiveDiff ? (
+                            <pre className="bg-slate-950 text-emerald-400 font-mono text-[11px] p-3.5 rounded-lg overflow-x-auto shadow-inner leading-relaxed">
+                              {effectiveDiff}
+                            </pre>
+                          ) : (
+                            <p className="panel-caption evidence-block">
+                              {p.action === 'EXCEPTION'
+                                ? 'No automated code patch applies to an exception plan; approving records an exception instead of opening a PR.'
+                                : 'No diff has been generated yet.'}
+                            </p>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label htmlFor={messageId} className="block text-sm font-semibold">
+                        Approval or rejection message <span className="text-rose-700" aria-hidden="true">*</span>
+                      </label>
+                      <textarea
+                        id={messageId}
+                        rows={2}
+                        required
+                        aria-required="true"
+                        aria-invalid={Boolean(messageError)}
+                        placeholder="Enter rationale for approving or rejecting this remediation plan (required)..."
+                        value={currentMessage}
+                        onChange={(event) => {
+                          const nextVal = event.target.value;
+                          setDecisionMessages((prev) => ({ ...prev, [p.id]: nextVal }));
+                          if (nextVal.trim() && messageErrors[p.id]) {
+                            setMessageErrors((prev) => {
+                              const next = { ...prev };
+                              delete next[p.id];
+                              return next;
+                            });
+                          }
+                        }}
+                        className={`field-control resize-y ${messageError ? 'border-rose-500' : ''}`}
+                      />
+                      {messageError && (
+                        <p role="alert" className="text-xs font-medium text-rose-700">
+                          {messageError}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="review-footer">
+                      {p.requiredGroups && p.requiredGroups.length > 0 && (
+                        <select
+                          aria-label={`Approver group for ${p.id}`}
+                          value={selectedGroups[p.id] || p.requiredGroups.find((group) => !(p.satisfiedGroups || []).includes(group)) || p.requiredGroups[0]}
+                          onChange={(event) => setSelectedGroups({ ...selectedGroups, [p.id]: event.target.value })}
+                          className="field-control w-auto max-w-full"
+                        >
+                          {p.requiredGroups.map((group) => (
+                            <option key={group} value={group} disabled={(p.satisfiedGroups || []).includes(group)}>
+                              {group}{(p.satisfiedGroups || []).includes(group) ? ' (approved)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="ml-auto flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={submittingId === p.id}
+                          onClick={() => void handleDecision(p, false)}
+                          className="dashboard-button text-rose-800"
+                        >
+                          Reject proposal
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingId === p.id}
+                          onClick={() => void handleDecision(p, true)}
+                          className="dashboard-button dashboard-button-primary"
+                        >
+                          <IconCheck className="size-4" />{' '}
+                          {submittingId === p.id
+                            ? 'Submitting…'
+                            : p.action === 'EXCEPTION'
+                              ? 'Acknowledge exception'
+                              : 'Authorize & resume'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
-              </div>
-
-              <div className="review-footer">
-                {p.requiredGroups && p.requiredGroups.length > 0 && (
-                  <select
-                    aria-label={`Approver group for ${p.id}`}
-                    value={selectedGroups[p.id] || p.requiredGroups.find((group) => !(p.satisfiedGroups || []).includes(group)) || p.requiredGroups[0]}
-                    onChange={(event) => setSelectedGroups({ ...selectedGroups, [p.id]: event.target.value })}
-                    className="field-control w-auto max-w-full"
-                  >
-                    {p.requiredGroups.map((group) => (
-                      <option key={group} value={group} disabled={(p.satisfiedGroups || []).includes(group)}>
-                        {group}{(p.satisfiedGroups || []).includes(group) ? ' (approved)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <div className="ml-auto flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={submittingId === p.id}
-                    onClick={() => void handleDecision(p, false)}
-                    className="dashboard-button text-rose-800"
-                  >
-                    Reject proposal
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submittingId === p.id}
-                    onClick={() => void handleDecision(p, true)}
-                    className="dashboard-button dashboard-button-primary"
-                  >
-                    <IconCheck className="size-4" />{' '}
-                    {submittingId === p.id
-                      ? 'Submitting…'
-                      : p.action === 'EXCEPTION'
-                        ? 'Acknowledge exception'
-                        : 'Authorize & resume'}
-                  </button>
-                </div>
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
+          {filteredPlans.length > 0 && (
+            <div className="dashboard-panel overflow-hidden">
+              <PaginationBar
+                page={safeApprovalPage}
+                totalItems={filteredPlans.length}
+                pageSize={APPROVAL_PAGE_SIZE}
+                loading={refreshing}
+                itemLabel="approvals"
+                onPageChange={(nextPage) => {
+                  setApprovalPage(nextPage);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              />
+            </div>
+          )}
         </section>
+      )}
+
+      {showGoToTop && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label="Go to top"
+          data-toast-open={Boolean(message)}
+          className="dashboard-button go-to-top-button"
+        >
+          <IconArrowUp className="size-4" />
+          Top
+        </button>
       )}
     </div>
   );
