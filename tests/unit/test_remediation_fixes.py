@@ -374,9 +374,13 @@ def test_reconcile_isolates_ecosystems_and_does_not_stamp_unrelated_plans_with_p
     ):
         reconcile_node(state)
 
-    # npm plans share one campaign branch; pip:lxml keeps its own branch and PR #7
-    assert plan_npm_1.branch_name == plan_npm_2.branch_name
+    # Each plan gets its own isolated per-plan branch by default; pip:lxml keeps PR #7
+    assert plan_npm_1.branch_name != plan_npm_2.branch_name
     assert plan_npm_1.branch_name != plan_pip.branch_name
+    assert plan_npm_2.branch_name != plan_pip.branch_name
+    assert (plan_npm_1.branch_name or "").startswith("vulnflow/fix-")
+    assert (plan_npm_2.branch_name or "").startswith("vulnflow/fix-")
+    assert (plan_pip.branch_name or "").startswith("vulnflow/fix-")
     assert plan_npm_1.reconcile_outcome == ReconcileOutcome.CREATED.value
     assert plan_npm_2.reconcile_outcome == ReconcileOutcome.CREATED.value
     assert plan_npm_1.existing_pr_number is None
@@ -424,3 +428,151 @@ def test_reconcile_isolates_ecosystems_and_does_not_stamp_unrelated_plans_with_p
     rc_by_id = {rc.root_cause_id: rc for rc in report.root_causes}
     assert rc_by_id["PKG-pip:lxml"].fix_status_note == "fix in progress (PR #7)"
     assert rc_by_id["PKG-npm:axios"].fix_status_note is None
+
+
+def test_approve_node_verifies_applied_pr_coverage_and_isolates_plans(tmp_path: Path) -> None:
+    from vulnflow.contracts.remediation_plan import PlanLifecycleStatus
+    from vulnflow.orchestrator.approval import ApprovalGate
+    from vulnflow.orchestrator.nodes import approve_node
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "requirements.txt").write_text("urllib3==1.24\nlxml==4.3.0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    plan_axios = RemediationPlan(
+        id="PLAN-AXIOS",
+        finding_ids=["FND-AXIOS"],
+        root_cause_id="PKG-npm:axios",
+        target_package="npm:axios",
+        target_version="1.18.0",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+        policy_result=PolicyResult(status="approved"),
+    )
+    assign_plan_identity(plan_axios, repo_id="acme/demo")
+    axios_marker = build_pr_marker(plan_axios.plan_key or "", plan_axios.fingerprint or "", "RUN-prev")
+
+    plan_urllib3 = RemediationPlan(
+        id="PLAN-URLLIB3",
+        finding_ids=["FND-URLLIB3"],
+        root_cause_id="PKG-pip:urllib3",
+        target_package="pip:urllib3",
+        target_version="2.8.0",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+        policy_result=PolicyResult(status="approved"),
+    )
+    plan_lxml = RemediationPlan(
+        id="PLAN-LXML",
+        finding_ids=["FND-LXML"],
+        root_cause_id="PKG-pip:lxml",
+        target_package="pip:lxml",
+        target_version="6.1.0",
+        action=RemediationAction.BUMP,
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+        policy_result=PolicyResult(status="unknown"),
+    )
+    assign_plan_identity(plan_urllib3, repo_id="acme/demo")
+    assign_plan_identity(plan_lxml, repo_id="acme/demo")
+
+    class _MockBridge:
+        token = "tok"
+
+        def is_configured(self) -> bool:
+            return True
+
+        def get_default_branch(self, owner: str, repo: str) -> dict[str, str]:
+            del owner, repo
+            return {"name": "main", "sha": "base-sha"}
+
+        def get_branch(self, owner: str, repo: str, branch: str) -> None:
+            del owner, repo, branch
+            return None
+
+        def list_pull_requests(
+            self, owner: str, repo: str, *, head: str | None = None, state: str = "all"
+        ) -> list[dict[str, object]]:
+            del owner, repo, head, state
+            return []
+
+        def get_pull_request(self, owner: str, repo: str, pr_number: int) -> dict[str, object] | None:
+            del owner, repo
+            if pr_number == 7:
+                return {
+                    "pr_number": 7,
+                    "pr_url": "https://github.com/acme/demo/pull/7",
+                    "state": "open",
+                    "merged": False,
+                    "head_ref": "vulnflow/campaign-old",
+                    "body": f"Fix axios\n\n{axios_marker}",
+                }
+            return None
+
+    gate = ApprovalGate(persistence_file=tmp_path / ".vulnflow" / "approvals.json")
+    seed_state = VulnFlowState(
+        run_id="RUN-seed",
+        repo_path=str(tmp_path),
+        ecosystem="pip",
+        plans=[plan_urllib3, plan_lxml],
+    )
+    res_u = gate.resolve_plan(seed_state, plan_urllib3)
+    res_l = gate.resolve_plan(seed_state, plan_lxml)
+
+    # Recording an applied PR while a request is still pending must not stamp applied_pr_number.
+    gate.record_applied_pr(
+        seed_state,
+        plan_lxml,
+        7,
+        "https://github.com/acme/demo/pull/7",
+        repo_path=str(tmp_path),
+    )
+    assert gate._requests[res_l["approval_request_id"]]["applied_pr_number"] is None
+
+    # Simulate stale applied_pr_number=7 on pip:urllib3's approved record (PR #7 only covers axios).
+    gate.record_decision(
+        plan_urllib3.id,
+        approved=True,
+        reviewer="sec@corp.internal",
+        repo_path=str(tmp_path),
+    )
+    gate._requests[res_u["approval_request_id"]]["applied_pr_number"] = 7
+    gate._requests[res_u["approval_request_id"]]["applied_pr_url"] = "https://github.com/acme/demo/pull/7"
+    gate._save_persisted(str(tmp_path))
+
+    run_state = VulnFlowState(
+        run_id="RUN-verify-pr",
+        repo_path=str(tmp_path),
+        ecosystem="pip",
+        plans=[plan_urllib3, plan_lxml],
+    )
+    git_srv = GitServer()
+    with (
+        patch.object(external_mcp, "github_mcp_bridge", _MockBridge()),
+        patch("vulnflow.orchestrator.reconcile.git_server", git_srv),
+        patch("vulnflow.orchestrator.nodes.git_server", git_srv),
+        patch("vulnflow.orchestrator.approval.git_server", git_srv),
+        patch.object(GitServer, "_extract_repo_name", return_value="acme/demo"),
+        patch("vulnflow.orchestrator.nodes.global_approval_gate", gate),
+        patch("vulnflow.orchestrator.reconcile.global_approval_gate", gate),
+    ):
+        reconcile_node(run_state)
+        out = approve_node(run_state)
+
+    assert plan_urllib3.branch_name != plan_lxml.branch_name
+    assert (plan_urllib3.branch_name or "").startswith("vulnflow/fix-pip-urllib3-")
+    assert (plan_lxml.branch_name or "").startswith("vulnflow/fix-pip-lxml-")
+    assert [p.id for p in out.approved_plans] == [plan_urllib3.id]
+    assert [p.id for p in out.pending_approval_plans] == [plan_lxml.id]
+    assert plan_urllib3.reconcile_outcome == ReconcileOutcome.CREATED.value
+    assert plan_urllib3.existing_pr_number is None
+    assert plan_urllib3.lifecycle_status == PlanLifecycleStatus.APPROVED.value
+
+    fixed = fix_node(out)
+    assert len(fixed.patches) == 1
+    assert fixed.patches[0]["plan_id"] == plan_urllib3.id
+    assert fixed.patches[0]["branch"] == plan_urllib3.branch_name
+    assert fixed.patches[0]["is_campaign"] is False

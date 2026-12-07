@@ -72,3 +72,92 @@ export function StatCard({ label, value, detail, icon: Icon, tone = 'violet' }: 
     </div>
   );
 }
+
+interface PaginationBarProps {
+  page: number;
+  totalItems: number;
+  pageSize: number;
+  loading?: boolean;
+  itemLabel?: string;
+  onPageChange: (page: number) => void;
+}
+
+function buildPageWindow(current: number, totalPages: number): Array<number | 'ellipsis'> {
+  if (totalPages <= 5) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(totalPages - 1, current + 1);
+  if (start > 2) pages.push('ellipsis');
+  for (let p = start; p <= end; p += 1) pages.push(p);
+  if (end < totalPages - 1) pages.push('ellipsis');
+  pages.push(totalPages);
+  return pages;
+}
+
+export function PaginationBar({
+  page,
+  totalItems,
+  pageSize,
+  loading = false,
+  itemLabel = 'items',
+  onPageChange,
+}: PaginationBarProps) {
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  if (totalItems === 0) return null;
+  const startItem = (page - 1) * pageSize + 1;
+  const endItem = Math.min(totalItems, page * pageSize);
+  const windowPages = buildPageWindow(page, totalPages);
+
+  return (
+    <nav
+      aria-label="Pagination"
+      className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-t border-[var(--line)] text-xs"
+    >
+      <span className="panel-caption tabular-nums">
+        Showing {startItem}&ndash;{endItem} of {totalItems} {itemLabel} (page {page} of {totalPages})
+      </span>
+      {totalPages > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            className="dashboard-button text-xs min-h-[32px] py-1 px-2.5"
+            disabled={page <= 1 || loading}
+            onClick={() => onPageChange(page - 1)}
+          >
+            Previous
+          </button>
+          {windowPages.map((entry, idx) => (
+            entry === 'ellipsis' ? (
+              <span key={`ellipsis-${idx}`} className="px-1 text-slate-400" aria-hidden="true">…</span>
+            ) : (
+              <button
+                key={entry}
+                type="button"
+                className={
+                  entry === page
+                    ? 'dashboard-button dashboard-button-primary text-xs min-h-[32px] py-1 px-2.5 tabular-nums'
+                    : 'dashboard-button text-xs min-h-[32px] py-1 px-2.5 tabular-nums'
+                }
+                aria-current={entry === page ? 'page' : undefined}
+                disabled={loading}
+                onClick={() => onPageChange(entry)}
+              >
+                {entry}
+              </button>
+            )
+          ))}
+          <button
+            type="button"
+            className="dashboard-button text-xs min-h-[32px] py-1 px-2.5"
+            disabled={page >= totalPages || loading}
+            onClick={() => onPageChange(page + 1)}
+          >
+            Next
+          </button>
+        </div>
+      )}
+    </nav>
+  );
+}

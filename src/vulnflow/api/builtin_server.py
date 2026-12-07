@@ -25,7 +25,9 @@ if str(_REPO_ROOT) not in sys.path:
 from api.routes.approvals import (
     authorize_api_approval_actor,
     execute_email_action,
+    get_approval_detail,
     get_approval_queue,
+    get_approval_summary,
     render_email_action_confirmation_html,
     submit_approval,
     validate_approval_repo_target,
@@ -39,13 +41,21 @@ from api.routes.auth import (
     handle_auth_otp_verify,
     handle_auth_session,
 )
+from api.routes.events import get_events_config, iter_sse_events, parse_last_event_id
 from api.routes.graph import get_graph_data
 from api.routes.metrics import (
     ask_executive_copilot,
     generate_executive_brief,
     get_metrics,
 )
-from api.routes.runs import RunQueueFull, enqueue_run, get_run, get_run_report, list_runs
+from api.routes.runs import (
+    RunQueueFull,
+    enqueue_run,
+    get_run,
+    get_run_report,
+    get_run_section,
+    list_runs_paginated,
+)
 from api.security import (
     MAX_REQUEST_BYTES,
     ApiSecurityError,
@@ -89,7 +99,7 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
         )
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-VulnFlow-Signature",
+            "Content-Type, Authorization, X-VulnFlow-Signature, Last-Event-ID",
         )
         for hdr_name, hdr_val in extra_headers or []:
             self.send_header(hdr_name, hdr_val)
@@ -151,10 +161,26 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
-            # 2. List runs
+            # 2. List runs (server-paginated lightweight summaries)
             if path == "/api/runs":
-                limit = int(params.get("limit", [50])[0])
-                self._send_json(200, {"runs": list_runs(limit=limit)})
+                limit = int(params.get("limit", [10])[0])
+                page = int(params.get("page", [1])[0])
+                offset_raw = params.get("offset", [None])[0]
+                offset = int(offset_raw) if offset_raw is not None else None
+                status_filter = params.get("status", [None])[0]
+                repo_filter = params.get("repo", [None])[0]
+                query_text = params.get("q", [None])[0]
+                self._send_json(
+                    200,
+                    list_runs_paginated(
+                        page=page,
+                        limit=limit,
+                        offset=offset,
+                        status=status_filter,
+                        repo=repo_filter,
+                        query=query_text,
+                    ),
+                )
                 return
 
             if path == "/api/metrics":
@@ -162,29 +188,43 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, get_metrics(limit=limit))
                 return
 
-            # 3. Single run report
-            if path.startswith("/api/runs/") and path.endswith("/report"):
+            # 3. Single run report and on-demand run sections
+            if path.startswith("/api/runs/"):
                 parts = path.strip("/").split("/")
-                if len(parts) >= 3:
-                    run_id = parts[2]
-                    report = get_run_report(run_id)
-                    if report:
-                        self._send_json(200, {"run_id": run_id, "report": report})
+                if len(parts) == 4:
+                    _, _, run_id, subresource = parts
+                    if subresource == "report":
+                        report = get_run_report(run_id)
+                        if report:
+                            self._send_json(200, {"run_id": run_id, "report": report})
+                        else:
+                            self._send_json(
+                                404, {"detail": f"Report for run {run_id} not found"}
+                            )
+                        return
+                    section_data = get_run_section(
+                        run_id,
+                        subresource,
+                        offset=int(params.get("offset", [0])[0]),
+                        limit=int(params.get("limit", [10])[0]),
+                        severity=params.get("severity", [None])[0],
+                    )
+                    if section_data is not None:
+                        self._send_json(200, section_data)
                     else:
                         self._send_json(
-                            404, {"detail": f"Report for run {run_id} not found"}
+                            404, {"detail": f"Run section {subresource} for {run_id} not found"}
                         )
                     return
 
-            # 4. Single run details
-            if path.startswith("/api/runs/"):
-                run_id = path.strip("/").split("/")[-1]
-                run_data = get_run(run_id)
-                if run_data:
-                    self._send_json(200, run_data)
-                else:
-                    self._send_json(404, {"detail": f"Run {run_id} not found"})
-                return
+                if len(parts) == 3:
+                    run_id = parts[2]
+                    run_data = get_run(run_id)
+                    if run_data:
+                        self._send_json(200, run_data)
+                    else:
+                        self._send_json(404, {"detail": f"Run {run_id} not found"})
+                    return
 
             # 5. Auth routes
             if path == "/api/auth/session":
@@ -213,7 +253,15 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
-            # 5a. List approvals
+            # 5a. Lightweight approval summary, full queue, and on-demand approval detail
+            if path == "/api/approvals/summary":
+                repo = params.get("repo", [""])[0]
+                summary = get_approval_summary(
+                    repo_path=validate_approval_repo_target(repo) if repo else None
+                )
+                self._send_json(200, summary)
+                return
+
             if path == "/api/approvals":
                 repo = params.get("repo", [""])[0]
                 response = get_approval_queue(
@@ -232,6 +280,47 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                 self._send_bytes(
                     status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
                 )
+                return
+
+            if path.startswith("/api/approvals/"):
+                plan_id = path.strip("/").split("/")[-1]
+                repo = params.get("repo", [""])[0]
+                detail = get_approval_detail(
+                    plan_id,
+                    repo_path=validate_approval_repo_target(repo) if repo else None,
+                )
+                if detail is None:
+                    self._send_json(404, {"detail": f"Approval {plan_id} not found"})
+                else:
+                    self._send_json(200, detail)
+                return
+
+            # 5c. Lightweight realtime events config & SSE stream
+            if path == "/api/events/config":
+                self._send_json(200, get_events_config())
+                return
+
+            if path == "/api/events/stream":
+                last_id = parse_last_event_id(
+                    self.headers.get("Last-Event-ID") or params.get("lastEventId", [None])[0]
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-transform")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                request_origin = self.headers.get("Origin", "")
+                if request_origin in configured_cors_origins():
+                    self.send_header("Access-Control-Allow-Origin", request_origin)
+                    self.send_header("Access-Control-Allow-Credentials", "true")
+                    self.send_header("Vary", "Origin")
+                self.end_headers()
+                try:
+                    for chunk in iter_sse_events(last_event_id=last_id):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
                 return
 
             # 6. Graph data

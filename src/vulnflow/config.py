@@ -92,6 +92,7 @@ class ReconcileConfig:
     approval_ttl_days: float = 30.0
     bot_author_name: str = "VulnFlow Bot"
     bot_author_email: str = "bot@vulnflow.dev"
+    campaign_batching: bool = False
 
 
 @dataclass
@@ -287,6 +288,10 @@ class VulnFlowConfig:
             or "VulnFlow Bot",
             bot_author_email=os.getenv("VULNFLOW_BOT_AUTHOR_EMAIL", "bot@vulnflow.dev").strip()
             or "bot@vulnflow.dev",
+            campaign_batching=os.getenv("VULNFLOW_CAMPAIGN_BATCHING", "false")
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
         )
 
         return cls(

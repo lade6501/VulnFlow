@@ -262,7 +262,18 @@ def test_queue_uses_supabase_only_when_configured(
                 "target_version": "4.17.21",
                 "action": "bump",
                 "risk_tier": "review",
-            }
+                "created_at": "2026-12-05T10:00:00Z",
+            },
+            {
+                "approval_request_id": "APR-remote-2",
+                "plan_id": "PLAN-remote-2",
+                "repository_key": "vishal-lade/test-vulnflow-repo",
+                "target_package": "pip:Django",
+                "target_version": "4.2.0",
+                "action": "bump",
+                "risk_tier": "review",
+                "created_at": "2026-12-06T10:00:00Z",
+            },
         ]
 
     monkeypatch.setattr(store, "list_pending", list_pending)
@@ -273,7 +284,8 @@ def test_queue_uses_supabase_only_when_configured(
     if remote_fails:
         assert queue.plans == []
     else:
-        assert [plan.id for plan in queue.plans] == ["PLAN-remote-1"]
+        assert [plan.id for plan in queue.plans] == ["PLAN-remote-2", "PLAN-remote-1"]
+        assert [plan.ecosystem for plan in queue.plans] == ["python", "npm"]
 
 
 def test_remote_repo_approval_validation_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:

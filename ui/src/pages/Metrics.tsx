@@ -3,16 +3,17 @@ ui/src/pages/Metrics.tsx
 Executive cost, ROI, AI brief, and security posture dashboard.
 */
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   askExecutiveCopilot,
   fetchExecutiveBrief,
   fetchMetrics,
   type ExecutiveBriefResponse,
   type ExecutiveCopilotResponse,
-  type MetricsData,
   type RoiAssumptions,
 } from '../api/client';
+import { queryKeys } from '../api/queryClient';
 import { PageHeader, RefreshButton, StatCard } from '../components/Dashboard';
 import {
   IconAlertTriangle,
@@ -66,10 +67,6 @@ const formatDuration = (seconds: number | null) => {
 };
 
 export const Metrics: React.FC = () => {
-  const [data, setData] = useState<MetricsData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
   const [assumptions, setAssumptions] = useState<RoiAssumptions>(DEFAULT_ASSUMPTIONS);
   const [showAssumptions, setShowAssumptions] = useState(false);
 
@@ -82,23 +79,19 @@ export const Metrics: React.FC = () => {
 
   const [showEvalDetails, setShowEvalDetails] = useState(false);
 
-  const loadMetrics = async () => {
-    setLoading(true);
-    try {
-      const next = await fetchMetrics();
-      setData(next);
-      setError(null);
-    } catch {
-      setError('Could not load metrics from the VulnFlow API.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const metricsQuery = useQuery({
+    queryKey: queryKeys.metrics.all(500),
+    queryFn: ({ signal }) => fetchMetrics(500, signal),
+    staleTime: 60_000,
+  });
 
-  useEffect(() => {
-    const initialLoad = setTimeout(() => void loadMetrics(), 0);
-    return () => clearTimeout(initialLoad);
-  }, []);
+  const data = metricsQuery.data ?? null;
+  const loading = metricsQuery.isFetching;
+  const error = metricsQuery.isError ? 'Could not load metrics from the VulnFlow API.' : null;
+
+  const loadMetrics = async () => {
+    await metricsQuery.refetch();
+  };
 
   const handleGenerateBrief = async (forceRefresh = false) => {
     setBriefLoading(true);

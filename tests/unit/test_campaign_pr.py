@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from vulnflow.contracts.remediation_plan import (
     PolicyResult,
     RemediationAction,
@@ -98,8 +100,13 @@ def test_format_campaign_pr_body_matrix_and_details() -> None:
     assert "✅ ZERO REMAINING FINDINGS" in body
 
 
-def test_fix_node_batches_multiple_dependencies_into_campaign_branch(tmp_path: Path) -> None:
-    """Verify fix_node groups multiple approved bump plans onto a single campaign branch."""
+def test_fix_node_batches_multiple_dependencies_into_campaign_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fix_node groups multiple approved bump plans onto a single campaign branch when enabled."""
+    from vulnflow.config import settings
+
+    monkeypatch.setattr(settings.reconcile, "campaign_batching", True)
     _init_test_git_repo(tmp_path)
 
     # Create dummy package.json
@@ -173,6 +180,56 @@ def test_fix_node_batches_multiple_dependencies_into_campaign_branch(tmp_path: P
     assert "BRANCH_CREATED" in audit_types
     assert "PATCH_APPLIED" in audit_types
     assert "COMMIT_CREATED" in audit_types
+
+
+def test_fix_node_isolates_multiple_dependencies_by_default(tmp_path: Path) -> None:
+    """Verify fix_node creates separate isolated branches per approved plan by default."""
+    _init_test_git_repo(tmp_path)
+
+    pkg_file = tmp_path / "package.json"
+    pkg_file.write_text(
+        json.dumps({"name": "sample-app", "dependencies": {"lodash": "4.17.15", "axios": "0.21.1"}}, indent=2),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial package.json"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    plan_lodash = RemediationPlan(
+        id="PLAN-LODASH",
+        finding_ids=["FND-1"],
+        root_cause_id="PKG-npm:lodash",
+        action=RemediationAction.BUMP,
+        target_package="lodash",
+        target_version="4.17.21",
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+        rationale="Upgrade lodash",
+    )
+    plan_axios = RemediationPlan(
+        id="PLAN-AXIOS",
+        finding_ids=["FND-2"],
+        root_cause_id="PKG-npm:axios",
+        action=RemediationAction.BUMP,
+        target_package="axios",
+        target_version="1.6.0",
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+        rationale="Upgrade axios",
+    )
+
+    state = VulnFlowState(
+        run_id="run-isolated-test-123456",
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        approved_plans=[plan_lodash, plan_axios],
+    )
+
+    final_state = orchestrator_fix_node(state)
+
+    assert final_state.created_branches == ["vulnflow/fix-npm-lodash", "vulnflow/fix-npm-axios"]
+    assert len(final_state.patches) == 2
+    assert {p["branch"] for p in final_state.patches} == {"vulnflow/fix-npm-lodash", "vulnflow/fix-npm-axios"}
+    assert all(p["is_campaign"] is False for p in final_state.patches)
 
 
 def test_fix_node_single_dependency_uses_single_branch(tmp_path: Path) -> None:

@@ -23,7 +23,9 @@ for _p in (str(_SRC_DIR), str(_REPO_ROOT)):
 from api.routes.approvals import (
     authorize_api_approval_actor,
     execute_email_action,
+    get_approval_detail,
     get_approval_queue,
+    get_approval_summary,
     render_email_action_confirmation_html,
     submit_approval,
     validate_approval_repo_target,
@@ -37,6 +39,11 @@ from api.routes.auth import (
     handle_auth_otp_verify,
     handle_auth_session,
 )
+from api.routes.events import (
+    async_iter_sse_events,
+    get_events_config,
+    parse_last_event_id,
+)
 from api.routes.graph import get_graph_data
 from api.routes.metrics import (
     ask_executive_copilot,
@@ -48,7 +55,8 @@ from api.routes.runs import (
     enqueue_run,
     get_run,
     get_run_report,
-    list_runs,
+    get_run_section,
+    list_runs_paginated,
 )
 from api.security import (
     MAX_REQUEST_BYTES,
@@ -63,7 +71,9 @@ from api.security import (
 from vulnflow.contracts.approval import (
     ApprovalDecisionRequest,
     ApprovalDecisionResponse,
+    PendingApprovalDetailResponse,
     PendingApprovalListResponse,
+    PendingApprovalSummaryListResponse,
 )
 
 logger = logging.getLogger("vulnflow.api")
@@ -92,7 +102,7 @@ try:
         allow_origins=configured_cors_origins(),
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-VulnFlow-Signature"],
+        allow_headers=["Authorization", "Content-Type", "X-VulnFlow-Signature", "Last-Event-ID"],
     )
 
     def _fastapi_auth_response(auth_resp: AuthHttpResponse) -> Any:
@@ -161,8 +171,22 @@ try:
         return {"status": "healthy", "service": "vulnflow-api"}
 
     @app.get("/api/runs")
-    def api_list_runs(limit: int = 50) -> dict[str, Any]:
-        return {"runs": list_runs(limit=limit)}
+    def api_list_runs(
+        limit: int = 10,
+        page: int = 1,
+        offset: int | None = None,
+        status: str | None = None,
+        repo: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        return list_runs_paginated(
+            page=page,
+            limit=limit,
+            offset=offset,
+            status=status,
+            repo=repo,
+            query=q,
+        )
 
     @app.get("/api/metrics")
     def api_metrics(limit: int = 500) -> dict[str, Any]:
@@ -220,6 +244,27 @@ try:
             )
         return {"run_id": run_id, "report": report}
 
+    @app.get("/api/runs/{run_id}/{section}")
+    def api_get_run_section(
+        run_id: str,
+        section: str,
+        offset: int = 0,
+        limit: int = 10,
+        severity: str | None = None,
+    ) -> dict[str, Any]:
+        payload = get_run_section(
+            run_id,
+            section,
+            offset=offset,
+            limit=limit,
+            severity=severity,
+        )
+        if payload is None:
+            raise HTTPException(
+                status_code=404, detail=f"Section {section} for run {run_id} not found"
+            )
+        return payload
+
     @app.post("/api/runs", status_code=202)
     async def api_trigger_run(request: Request) -> dict[str, Any]:
         if not mutation_authorized(request.headers):
@@ -254,6 +299,14 @@ try:
         except RunQueueFull as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.get("/api/approvals/summary", response_model=PendingApprovalSummaryListResponse)
+    def api_list_approval_summaries(repo: str = "") -> PendingApprovalSummaryListResponse:
+        try:
+            repo_path = validate_approval_repo_target(repo) if repo else None
+        except ApiSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return get_approval_summary(repo_path=repo_path)
+
     @app.get("/api/approvals", response_model=PendingApprovalListResponse)
     def api_list_approvals(repo: str = "") -> PendingApprovalListResponse:
         try:
@@ -271,6 +324,38 @@ try:
             token, headers=req_headers
         )
         return HTMLResponse(content=html_body, status_code=status_code)
+
+    @app.get("/api/approvals/{plan_id}", response_model=PendingApprovalDetailResponse)
+    def api_get_approval_detail(plan_id: str, repo: str = "") -> PendingApprovalDetailResponse:
+        try:
+            repo_path = validate_approval_repo_target(repo) if repo else None
+        except ApiSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        detail = get_approval_detail(plan_id, repo_path=repo_path)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Approval {plan_id} not found")
+        return detail
+
+    @app.get("/api/events/config")
+    def api_events_config() -> dict[str, Any]:
+        return get_events_config()
+
+    @app.get("/api/events/stream")
+    def api_events_stream(request: Request, lastEventId: str = "") -> Any:
+        from fastapi.responses import StreamingResponse
+
+        last_id = parse_last_event_id(
+            request.headers.get("last-event-id") or lastEventId
+        )
+        return StreamingResponse(
+            async_iter_sse_events(last_event_id=last_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/approvals/email-action")
     async def api_email_action_submit(request: Request) -> Any:
@@ -411,8 +496,23 @@ except ImportError:
                         send, 200, {"status": "healthy", "service": "vulnflow-api"}
                     )
                 elif path == "/api/runs" and method == "GET":
-                    limit = int(params.get("limit", [50])[0])
-                    await self._send_json(send, 200, {"runs": list_runs(limit=limit)})
+                    limit = int(params.get("limit", [10])[0])
+                    page = int(params.get("page", [1])[0])
+                    offset_raw = params.get("offset", [None])[0]
+                    offset = int(offset_raw) if offset_raw is not None else None
+                    await self._send_json(
+                        send,
+                        200,
+                        list_runs_paginated(
+                            page=page,
+                            limit=limit,
+                            offset=offset,
+                            status=params.get("status", [None])[0],
+                            repo=params.get("repo", [None])[0],
+                            query=params.get("q", [None])[0],
+                        ),
+                        scope=scope,
+                    )
                 elif path == "/api/metrics" and method == "GET":
                     limit = int(params.get("limit", [500])[0])
                     await self._send_json(send, 200, get_metrics(limit=limit))
@@ -440,30 +540,43 @@ except ImportError:
                             assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
                         ),
                     )
-                elif (
-                    path.startswith("/api/runs/")
-                    and path.endswith("/report")
-                    and method == "GET"
-                ):
-                    run_id = path.split("/")[3]
-                    report = get_run_report(run_id)
-                    if report:
-                        await self._send_json(
-                            send, 200, {"run_id": run_id, "report": report}
-                        )
-                    else:
-                        await self._send_json(
-                            send, 404, {"detail": f"Report for run {run_id} not found"}
-                        )
                 elif path.startswith("/api/runs/") and method == "GET":
-                    run_id = path.split("/")[-1]
-                    run = get_run(run_id)
-                    if run:
-                        await self._send_json(send, 200, run)
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 4:
+                        _, _, run_id, subresource = parts
+                        if subresource == "report":
+                            report = get_run_report(run_id)
+                            if report:
+                                await self._send_json(
+                                    send, 200, {"run_id": run_id, "report": report}, scope=scope
+                                )
+                            else:
+                                await self._send_json(
+                                    send, 404, {"detail": f"Report for run {run_id} not found"}, scope=scope
+                                )
+                        else:
+                            section_data = get_run_section(
+                                run_id,
+                                subresource,
+                                offset=int(params.get("offset", [0])[0]),
+                                limit=int(params.get("limit", [10])[0]),
+                                severity=params.get("severity", [None])[0],
+                            )
+                            if section_data is not None:
+                                await self._send_json(send, 200, section_data, scope=scope)
+                            else:
+                                await self._send_json(
+                                    send, 404, {"detail": f"Run section {subresource} for {run_id} not found"}, scope=scope
+                                )
                     else:
-                        await self._send_json(
-                            send, 404, {"detail": f"Run {run_id} not found"}
-                        )
+                        run_id = parts[-1]
+                        run = get_run(run_id)
+                        if run:
+                            await self._send_json(send, 200, run, scope=scope)
+                        else:
+                            await self._send_json(
+                                send, 404, {"detail": f"Run {run_id} not found"}, scope=scope
+                            )
                 elif path == "/api/runs" and method == "POST":
                     headers = self._headers(scope)
                     if not mutation_authorized(headers):
@@ -517,6 +630,12 @@ except ImportError:
                 elif path == "/api/auth/otp/verify" and method == "POST":
                     raw = await self._read_body(receive)
                     await self._send_auth_response(send, scope, handle_auth_otp_verify(raw, self._headers(scope)))
+                elif path == "/api/approvals/summary" and method == "GET":
+                    repo_arg = params.get("repo", [""])[0]
+                    summary = get_approval_summary(
+                        repo_path=validate_approval_repo_target(repo_arg) if repo_arg else None
+                    )
+                    await self._send_json(send, 200, summary, scope=scope)
                 elif path == "/api/approvals" and method == "GET":
                     repo_arg = params.get("repo", [""])[0]
                     approvals = get_approval_queue(
@@ -531,6 +650,25 @@ except ImportError:
                     await self._send_response(
                         send, status_code, html_body.encode("utf-8"), "text/html; charset=utf-8", scope=scope
                     )
+                elif path.startswith("/api/approvals/") and method == "GET":
+                    plan_id = path.strip("/").split("/")[-1]
+                    repo_arg = params.get("repo", [""])[0]
+                    detail = get_approval_detail(
+                        plan_id,
+                        repo_path=validate_approval_repo_target(repo_arg) if repo_arg else None,
+                    )
+                    if detail is None:
+                        await self._send_json(send, 404, {"detail": f"Approval {plan_id} not found"}, scope=scope)
+                    else:
+                        await self._send_json(send, 200, detail, scope=scope)
+                elif path == "/api/events/config" and method == "GET":
+                    await self._send_json(send, 200, get_events_config(), scope=scope)
+                elif path == "/api/events/stream" and method == "GET":
+                    req_headers = self._headers(scope)
+                    last_id = parse_last_event_id(
+                        req_headers.get("last-event-id") or params.get("lastEventId", [None])[0]
+                    )
+                    await self._send_sse_stream(send, scope, last_event_id=last_id)
                 elif path == "/api/approvals/email-action" and method == "POST":
                     headers = self._headers(scope)
                     raw = await self._read_body(receive)
@@ -683,8 +821,27 @@ except ImportError:
         ) -> None:
             if isinstance(data, BaseModel):
                 data = data.model_dump(mode="json", by_alias=True, exclude_none=True)
-            raw = json.dumps(data).encode("utf-8")
+            raw = json.dumps(data, default=str).encode("utf-8")
             await self._send_response(send, status, raw, "application/json", scope=scope)
+
+        async def _send_sse_stream(
+            self, send: Any, scope: Any, *, last_event_id: int | None = None
+        ) -> None:
+            headers = [
+                (b"content-type", b"text/event-stream; charset=utf-8"),
+                (b"cache-control", b"no-cache, no-transform"),
+                (b"connection", b"keep-alive"),
+                (b"x-accel-buffering", b"no"),
+            ]
+            origins = configured_cors_origins()
+            req_origin = self._headers(scope).get("origin", "") if scope else ""
+            if req_origin and req_origin in origins:
+                headers.append((b"access-control-allow-origin", req_origin.encode("utf-8")))
+                headers.append((b"access-control-allow-credentials", b"true"))
+                headers.append((b"vary", b"Origin"))
+            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            async for chunk in async_iter_sse_events(last_event_id=last_event_id):
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
         async def _send_response(
             self,
@@ -701,7 +858,7 @@ except ImportError:
                 (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
                 (
                     b"access-control-allow-headers",
-                    b"Content-Type, Authorization, X-VulnFlow-Signature",
+                    b"Content-Type, Authorization, X-VulnFlow-Signature, Last-Event-ID",
                 ),
             ]
             origins = configured_cors_origins()

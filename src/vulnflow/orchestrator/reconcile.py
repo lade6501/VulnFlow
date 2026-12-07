@@ -274,26 +274,27 @@ def reconcile_node(
             state=state,
         )
 
-        dep_plans = [
-            p
-            for p in state.plans
-            if p.action in (RemediationAction.BUMP, RemediationAction.REPLACE)
-            and (p.target_version or p.action == RemediationAction.REPLACE)
-            and p.risk_tier != RiskTier.BLOCKED
-        ]
-        dep_plans_by_eco: Dict[str, List[RemediationPlan]] = {}
-        for p in dep_plans:
-            dep_plans_by_eco.setdefault(
-                infer_plan_ecosystem(p, state.ecosystem), []
-            ).append(p)
-        for eco_plans in dep_plans_by_eco.values():
-            if len(eco_plans) > 1:
-                camp_key = derive_campaign_key(
-                    repo_id, [p.plan_key for p in eco_plans if p.plan_key]
-                )
-                camp_branch = derive_branch_name(camp_key, is_campaign=True)
-                for p in eco_plans:
-                    p.branch_name = camp_branch
+        if settings.reconcile.campaign_batching:
+            dep_plans = [
+                p
+                for p in state.plans
+                if p.action in (RemediationAction.BUMP, RemediationAction.REPLACE)
+                and (p.target_version or p.action == RemediationAction.REPLACE)
+                and p.risk_tier != RiskTier.BLOCKED
+            ]
+            dep_plans_by_eco: Dict[str, List[RemediationPlan]] = {}
+            for p in dep_plans:
+                dep_plans_by_eco.setdefault(
+                    infer_plan_ecosystem(p, state.ecosystem), []
+                ).append(p)
+            for eco_plans in dep_plans_by_eco.values():
+                if len(eco_plans) > 1:
+                    camp_key = derive_campaign_key(
+                        repo_id, [p.plan_key for p in eco_plans if p.plan_key]
+                    )
+                    camp_branch = derive_branch_name(camp_key, is_campaign=True)
+                    for p in eco_plans:
+                        p.branch_name = camp_branch
 
         cooldown_days = settings.reconcile.rejected_cooldown_days
         inspected_by_branch: Dict[str, Dict[str, Any]] = {}

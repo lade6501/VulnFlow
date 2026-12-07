@@ -1,22 +1,70 @@
 /*
 ui/src/api/client.ts
-Frontend HTTP client for communicating with VulnFlow FastAPI endpoints.
+Frontend HTTP client for communicating with VulnFlow API endpoints.
+Caching, request deduplication, and invalidation are managed by TanStack Query.
 */
+
+import { queryClient, queryKeys } from './queryClient';
 
 export interface RunSummary {
   run_id: string;
   terminal_status: string;
   exit_code: number | null;
   repo_path?: string;
+  branch?: string | null;
   mode?: string;
+  ecosystem?: string | null;
   findings_count: number;
+  deduped_findings_count?: number;
+  root_cause_count?: number;
   plans_count: number;
   approved_count?: number;
   pending_count?: number;
+  fixes_applied?: number;
   prs_count: number;
   prs?: Array<{ title?: string; branch?: string; pr_url?: string; status?: string }>;
+  severity_summary?: Record<string, number>;
   blocking_reason?: string | null;
+  reconcile_outcome?: string | null;
+  has_report?: boolean;
   created_at?: number;
+  updated_at?: number;
+}
+
+export interface PaginationMeta {
+  page: number;
+  limit: number;
+  offset: number;
+  total: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
+}
+
+export interface RunListPage {
+  runs: RunSummary[];
+  pagination: PaginationMeta;
+}
+
+export interface RunOverview extends RunSummary {
+  scanner?: string;
+  current_node?: string | null;
+  error?: string | null;
+  exception_ticket?: Record<string, unknown> | null;
+  reconcile_outcomes?: Record<string, string>;
+  plan_lifecycles?: Record<string, string>;
+}
+
+export interface RunFindingItem {
+  id?: string;
+  type?: string;
+  scanner?: string;
+  package?: string;
+  version?: string;
+  severity?: string;
+  cve?: string[];
+  fix_versions?: string[];
+  location?: { file_path?: string; line?: number; dependency_path?: string[] };
 }
 
 export interface PlanItem {
@@ -27,23 +75,190 @@ export interface PlanItem {
   action: string;
   risk_tier: string;
   requires_approval: boolean;
+  lifecycle_status?: string;
   policy_status?: string;
+  policy_result?: { status?: string; reason?: string; rule_matched?: string };
   rationale?: string;
   findings_count?: number;
+  finding_ids?: string[];
 }
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
+export interface PaginatedSection<T> {
+  run_id: string;
+  items: T[];
+  total: number;
+  offset: number;
+  limit: number;
+}
 
-export async function fetchRuns(limit: number = 50): Promise<RunSummary[]> {
-  const res = await fetch(`${API_BASE}/api/runs?limit=${limit}`);
+export interface RunLogsSection {
+  run_id: string;
+  patches: Array<{
+    plan_id?: string;
+    branch?: string;
+    file_path?: string;
+    diff?: string;
+    summary?: string;
+  }>;
+  test_results: Array<Record<string, unknown>>;
+  created_branches: string[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface RunVerificationSection {
+  run_id: string;
+  items: Array<{
+    branch?: string;
+    verified?: boolean;
+    rescan_clean?: boolean;
+    details?: string;
+    remaining_finding_ids?: string[];
+    new_finding_ids?: string[];
+  }>;
+  reconciliations: Array<Record<string, unknown>>;
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface RunAuditEvent {
+  timestamp?: number | string;
+  node?: string;
+  event_type?: string;
+  actor?: string;
+  payload?: Record<string, unknown>;
+}
+
+export const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
+
+export interface FetchRunsParams {
+  page?: number;
+  limit?: number;
+  status?: string;
+  repo?: string;
+  q?: string;
+}
+
+export async function fetchRunsPage(
+  params: FetchRunsParams = {},
+  signal?: AbortSignal,
+): Promise<RunListPage> {
+  const page = params.page ?? 1;
+  const limit = params.limit ?? 10;
+  const search = new URLSearchParams();
+  search.set('page', String(page));
+  search.set('limit', String(limit));
+  if (params.status && params.status !== 'all') search.set('status', params.status);
+  if (params.repo?.trim()) search.set('repo', params.repo.trim());
+  if (params.q?.trim()) search.set('q', params.q.trim());
+
+  const res = await fetch(`${API_BASE}/api/runs?${search.toString()}`, { signal });
   if (!res.ok) throw new Error(`Runs request failed (${res.status})`);
   const data = await res.json();
   if (!Array.isArray(data.runs)) throw new Error('Invalid run list');
-  return data.runs;
+  const total = typeof data.pagination?.total === 'number' ? data.pagination.total : data.runs.length;
+  return {
+    runs: data.runs,
+    pagination: data.pagination ?? {
+      page,
+      limit,
+      offset: (page - 1) * limit,
+      total,
+      total_pages: Math.max(1, Math.ceil(total / limit)),
+      has_next: false,
+      has_prev: page > 1,
+    },
+  };
 }
 
-export async function fetchRunReport(runId: string): Promise<string> {
-  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/report`);
+export async function fetchRuns(limit: number = 10, signal?: AbortSignal): Promise<RunSummary[]> {
+  const page = await fetchRunsPage({ page: 1, limit }, signal);
+  return page.runs;
+}
+
+export function isTerminalRunStatus(status?: string | null): boolean {
+  return Boolean(status && status !== 'queued' && status !== 'running');
+}
+
+export async function fetchRunOverview(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunOverview> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/overview`, { signal });
+  if (!res.ok) throw new Error(`Run overview request failed (${res.status})`);
+  return res.json() as Promise<RunOverview>;
+}
+
+export async function fetchRunFindings(
+  runId: string,
+  params: { page?: number; limit?: number; severity?: string } = {},
+  signal?: AbortSignal,
+): Promise<PaginatedSection<RunFindingItem>> {
+  const limit = params.limit ?? 10;
+  const offset = ((params.page ?? 1) - 1) * limit;
+  const search = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  if (params.severity && params.severity !== 'all') search.set('severity', params.severity);
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/findings?${search.toString()}`, { signal });
+  if (!res.ok) throw new Error(`Findings request failed (${res.status})`);
+  return res.json() as Promise<PaginatedSection<RunFindingItem>>;
+}
+
+export async function fetchRunPlans(
+  runId: string,
+  params: { page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<PaginatedSection<PlanItem>> {
+  const limit = params.limit ?? 10;
+  const offset = ((params.page ?? 1) - 1) * limit;
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/plans?offset=${offset}&limit=${limit}`, { signal });
+  if (!res.ok) throw new Error(`Plans request failed (${res.status})`);
+  return res.json() as Promise<PaginatedSection<PlanItem>>;
+}
+
+export async function fetchRunLogs(
+  runId: string,
+  params: { page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<RunLogsSection> {
+  const limit = params.limit ?? 10;
+  const offset = ((params.page ?? 1) - 1) * limit;
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/logs?offset=${offset}&limit=${limit}`, { signal });
+  if (!res.ok) throw new Error(`Logs request failed (${res.status})`);
+  return res.json() as Promise<RunLogsSection>;
+}
+
+export async function fetchRunVerification(
+  runId: string,
+  params: { page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<RunVerificationSection> {
+  const limit = params.limit ?? 10;
+  const offset = ((params.page ?? 1) - 1) * limit;
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/verification?offset=${offset}&limit=${limit}`, { signal });
+  if (!res.ok) throw new Error(`Verification request failed (${res.status})`);
+  return res.json() as Promise<RunVerificationSection>;
+}
+
+export async function fetchRunAudit(
+  runId: string,
+  params: { page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<PaginatedSection<RunAuditEvent>> {
+  const limit = params.limit ?? 10;
+  const offset = ((params.page ?? 1) - 1) * limit;
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/audit?offset=${offset}&limit=${limit}`, { signal });
+  if (!res.ok) throw new Error(`Audit history request failed (${res.status})`);
+  return res.json() as Promise<PaginatedSection<RunAuditEvent>>;
+}
+
+export async function fetchRunReport(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/report`, { signal });
   if (!res.ok) throw new Error(`Report request failed (${res.status})`);
   const data = await res.json();
   return typeof data.report === 'string' ? data.report : '';
@@ -53,33 +268,85 @@ export interface PendingApprovalItem {
   id: string;
   approvalRequestId?: string;
   repo: string;
+  runId?: string | null;
   targetPackage: string;
   currentVersion: string;
   proposedVersion: string;
   action: string;
   riskTier: string;
-  reason: string;
-  rationale: string;
-  diff: string;
+  ecosystem?: string | null;
+  reason?: string;
+  rationale?: string;
+  diff?: string;
   requiredGroups?: string[];
   satisfiedGroups?: string[];
   createdAt?: string;
 }
 
+export interface ApprovalDecisionHistoryItem {
+  reviewer: string;
+  reviewerGroup: string;
+  approved: boolean;
+  reason: string;
+  createdAt?: string;
+}
+
+export interface PendingApprovalDetail extends PendingApprovalItem {
+  reason: string;
+  rationale: string;
+  diff: string;
+  status: string;
+  decisions?: ApprovalDecisionHistoryItem[];
+}
+
 export interface ApprovalQueue {
   plans: PendingApprovalItem[];
+  count?: number;
   supabase_status?: 'checked' | 'unavailable' | 'not_configured';
   organization_slug?: string | null;
   recorded_pending_runs?: number;
 }
 
-export async function fetchPendingApprovals(repo?: string): Promise<ApprovalQueue> {
-  const url = repo ? `${API_BASE}/api/approvals?repo=${encodeURIComponent(repo)}` : `${API_BASE}/api/approvals`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Approvals request failed (${res.status})`);
+export async function fetchApprovalSummary(
+  repo?: string,
+  signal?: AbortSignal,
+): Promise<ApprovalQueue> {
+  const url = repo
+    ? `${API_BASE}/api/approvals/summary?repo=${encodeURIComponent(repo)}`
+    : `${API_BASE}/api/approvals/summary`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`Approval summary request failed (${res.status})`);
   const data = await res.json();
-  if (!Array.isArray(data.plans)) throw new Error('Invalid approval list');
+  if (!Array.isArray(data.plans)) throw new Error('Invalid approval summary list');
   return data;
+}
+
+export async function fetchApprovalDetail(
+  planId: string,
+  repo?: string,
+  signal?: AbortSignal,
+): Promise<PendingApprovalDetail> {
+  const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+  const res = await fetch(`${API_BASE}/api/approvals/${encodeURIComponent(planId)}${qs}`, { signal });
+  if (!res.ok) throw new Error(`Approval detail request failed (${res.status})`);
+  return res.json() as Promise<PendingApprovalDetail>;
+}
+
+export async function fetchPendingApprovals(repo?: string, signal?: AbortSignal): Promise<ApprovalQueue> {
+  return fetchApprovalSummary(repo, signal);
+}
+
+export interface EventsConfig {
+  sse_enabled: boolean;
+  supabase_realtime_bridge: boolean;
+  supabase_url?: string | null;
+  supabase_anon_key?: string | null;
+}
+
+export async function fetchEventsConfig(signal?: AbortSignal): Promise<EventsConfig> {
+  const res = await fetch(`${API_BASE}/api/events/config`, { signal });
+  if (!res.ok) throw new Error(`Events config request failed (${res.status})`);
+  return res.json() as Promise<EventsConfig>;
 }
 
 export interface AuthSessionUser {
@@ -100,8 +367,8 @@ export interface AuthSessionState {
   user: AuthSessionUser | null;
 }
 
-export async function fetchAuthSession(): Promise<AuthSessionState> {
-  const res = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include' });
+export async function fetchAuthSession(signal?: AbortSignal): Promise<AuthSessionState> {
+  const res = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include', signal });
   if (!res.ok) throw new Error(`Auth session request failed (${res.status})`);
   return res.json() as Promise<AuthSessionState>;
 }
@@ -145,11 +412,15 @@ export async function submitPlanApproval(
   planId: string,
   approved: boolean,
   reviewer: string = 'security-lead',
-  reason: string = 'Authorized by security committee',
+  reason: string = '',
   reviewerGroup: string = 'security',
   repoPath?: string,
   apiToken?: string
 ): Promise<{ ok: boolean; status: string; terminalStatus?: string; error?: string }> {
+  const trimmedReason = reason.trim();
+  if (!trimmedReason) {
+    return { ok: false, status: 'validation_error', error: 'Approval or rejection message is required.' };
+  }
   try {
     const res = await fetch(`${API_BASE}/api/approvals/${planId}`, {
       method: 'POST',
@@ -162,17 +433,31 @@ export async function submitPlanApproval(
         approved,
         reviewer,
         reviewer_group: reviewerGroup,
-        reason,
+        reason: trimmedReason,
         repo_path: repoPath,
         resume: true,
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvals.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runs.lists() });
+      if (typeof data.run_id === 'string' && data.run_id) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.runs.detail(data.run_id) });
+      }
+    }
+    const detailError = typeof data.detail === 'string'
+      ? data.detail
+      : Array.isArray(data.detail) && typeof data.detail[0]?.msg === 'string'
+        ? data.detail[0].msg
+        : typeof data.error === 'string'
+          ? data.error
+          : undefined;
     return {
       ok: res.ok,
       status: data.status || (res.status === 401 ? 'unauthorized' : res.status === 403 ? 'forbidden' : 'error'),
       terminalStatus: data.terminal_status,
-      error: typeof data.detail === 'string' ? data.detail : typeof data.error === 'string' ? data.error : undefined,
+      error: detailError,
     };
   } catch (err) {
     console.warn('Approval decision request failed', err);
@@ -351,8 +636,8 @@ export interface ExecutiveCopilotResponse {
   error?: string;
 }
 
-export async function fetchMetrics(limit: number = 500): Promise<MetricsData> {
-  const res = await fetch(`${API_BASE}/api/metrics?limit=${limit}`);
+export async function fetchMetrics(limit: number = 500, signal?: AbortSignal): Promise<MetricsData> {
+  const res = await fetch(`${API_BASE}/api/metrics?limit=${limit}`, { signal });
   if (!res.ok) throw new Error(`Metrics request failed (${res.status})`);
   return res.json();
 }
@@ -420,9 +705,11 @@ export interface RunDependencyEvidence {
   }>;
 }
 
-export async function fetchRunDependencyEvidence(runId: string, signal: AbortSignal): Promise<RunDependencyEvidence> {
-  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}`, { signal });
-  if (!res.ok) throw new Error(`Run details request failed (${res.status})`);
-  const run = await res.json();
-  return run.evidence_snapshot ?? {};
+export async function fetchRunDependencyEvidence(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunDependencyEvidence> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/dependencies`, { signal });
+  if (!res.ok) throw new Error(`Run dependency request failed (${res.status})`);
+  return res.json() as Promise<RunDependencyEvidence>;
 }

@@ -194,11 +194,11 @@ def _load_latest_evaluation(results_dir: Path | None = None) -> dict[str, Any] |
 
 
 def _extract_pending_items() -> list[dict[str, Any]]:
-    """Best-effort fetch of pending approvals without raising on metrics reads."""
+    """Best-effort fetch of lightweight pending approval summaries without raising on metrics reads."""
     try:
-        from api.routes.approvals import get_approval_queue
+        from api.routes.approvals import get_approval_summary
 
-        queue = get_approval_queue()
+        queue = get_approval_summary()
         items: list[dict[str, Any]] = []
         for plan in queue.plans:
             items.append(
@@ -210,13 +210,12 @@ def _extract_pending_items() -> list[dict[str, Any]]:
                     "proposed_version": plan.proposed_version,
                     "action": plan.action,
                     "risk_tier": plan.risk_tier,
-                    "reason": plan.reason,
                     "created_at": plan.created_at,
                 }
             )
         return items
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Could not load pending approval queue for metrics: %s", exc)
+        logger.debug("Could not load pending approval summary for metrics: %s", exc)
         return []
 
 
@@ -760,7 +759,10 @@ def build_metrics(
 def get_metrics(limit: int = 500) -> dict[str, Any]:
     """Return current run metrics, executive ROI/spend, backlog, and latest eval artifact."""
     safe_limit = min(max(limit, 1), 5000)
-    runs = default_run_store.list_runs(limit=safe_limit)
+    if hasattr(default_run_store, "get_metrics_runs"):
+        runs = default_run_store.get_metrics_runs(limit=safe_limit)
+    else:
+        runs = default_run_store.list_runs(limit=safe_limit)
     list_info = getattr(default_run_store, "last_list_info", {}) or {}
     pending_items = _extract_pending_items()
     payload = build_metrics(

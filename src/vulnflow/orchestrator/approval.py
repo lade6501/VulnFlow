@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from vulnflow.api.events import default_event_bus
 from vulnflow.config import settings
 from vulnflow.contracts.remediation_plan import PlanLifecycleStatus, RemediationPlan
 from vulnflow.contracts.state import VulnFlowState
@@ -280,6 +281,13 @@ class ApprovalGate:
                         **(extra_audit or {}),
                     },
                 )
+                default_event_bus.publish(
+                    "approval_changed",
+                    entity_type="approval",
+                    entity_id=str(plan_id or approval_id),
+                    status=new_status,
+                    repo=repo_path,
+                )
                 return res
             except Exception as exc:
                 log_or_raise(store, "approval transition", exc)
@@ -343,6 +351,13 @@ class ApprovalGate:
                     "void_reason": req.get("void_reason"),
                     **(extra_audit or {}),
                 },
+            )
+            default_event_bus.publish(
+                "approval_changed",
+                entity_type="approval",
+                entity_id=str(plan_id or req.get("plan_id") or approval_id),
+                status=new_status,
+                repo=repo_path,
             )
             return {
                 "transitioned": True,
@@ -445,6 +460,13 @@ class ApprovalGate:
                         old_status=None,
                         new_status=str(result.get("status", "pending")),
                         state=state,
+                    )
+                    default_event_bus.publish(
+                        "approval_changed",
+                        entity_type="approval",
+                        entity_id=plan.id,
+                        status=str(result.get("status", "pending")),
+                        repo=state.repo_path,
                     )
                 return result
             except Exception as exc:
@@ -603,6 +625,13 @@ class ApprovalGate:
                     "risk_tier": str(plan.risk_tier),
                 },
             )
+            default_event_bus.publish(
+                "approval_changed",
+                entity_type="approval",
+                entity_id=plan.id,
+                status="pending",
+                repo=state.repo_path,
+            )
             return {
                 "approval_request_id": new_id,
                 "plan_id": plan.id,
@@ -651,7 +680,7 @@ class ApprovalGate:
         with self._lock:
             self._load_persisted(effective_repo)
             req = self._find_request_for_plan(plan.id)
-            if req is not None:
+            if req is not None and req.get("status") == "approved":
                 if resolved_num is not None:
                     req["applied_pr_number"] = resolved_num
                 if pr_url:
@@ -715,6 +744,13 @@ class ApprovalGate:
                         "aggregate_status": result.get("status"),
                         "reason": decision_reason,
                     },
+                )
+                default_event_bus.publish(
+                    "approval_changed",
+                    entity_type="approval",
+                    entity_id=plan_id,
+                    status=new_status,
+                    repo=repo_path,
                 )
                 return aggregate_approved
             except Exception as exc:
@@ -790,6 +826,13 @@ class ApprovalGate:
                 )
 
             self._save_persisted(repo_path)
+            default_event_bus.publish(
+                "approval_changed",
+                entity_type="approval",
+                entity_id=plan_id,
+                status="approved" if approved else "rejected",
+                repo=repo_path,
+            )
             logger.info(
                 "Recorded human decision for %s: approved=%s by %s",
                 plan_id,

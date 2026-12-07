@@ -24,10 +24,14 @@ from api.routes.html_views import (
 )
 from api.security import ApiSecurityError, validate_repo_path
 from vulnflow.contracts.approval import (
+    ApprovalDecisionHistoryItem,
     ApprovalDecisionResponse,
     ApprovalStatus,
+    PendingApprovalDetailResponse,
     PendingApprovalListResponse,
     PendingApprovalResponse,
+    PendingApprovalSummaryItem,
+    PendingApprovalSummaryListResponse,
 )
 from vulnflow.core.approval_tokens import (
     ApprovalTokenError,
@@ -51,6 +55,68 @@ from vulnflow.store.run_store import default_run_store
 from vulnflow.store.supabase_store import SupabaseStore, SupabaseStoreError
 
 logger = logging.getLogger("vulnflow.api.approvals")
+
+
+def _infer_approval_ecosystem(
+    target_package: Any = None,
+    root_cause_id: Any = None,
+    fallback_ecosystem: Any = None,
+) -> str:
+    """Normalize an approval item's package ecosystem for UI filtering."""
+    for candidate in (target_package or "", root_cause_id or ""):
+        text = str(candidate).strip().lower()
+        if not text:
+            continue
+        if text.startswith(("npm:", "node:")):
+            return "npm"
+        if text.startswith(("pip:", "pypi:", "python:")):
+            return "python"
+        if text.startswith(("maven:", "gradle:", "java:")):
+            return "java"
+        if text.startswith(("go:", "golang:")):
+            return "go"
+        if text.startswith(("cargo:", "rust:")):
+            return "cargo"
+        if text.startswith(("gem:", "rubygems:", "bundler:", "ruby:")):
+            return "ruby"
+        if text.startswith(("nuget:", "dotnet:")):
+            return "nuget"
+        if text.startswith("secret:"):
+            return "secrets"
+    norm = str(fallback_ecosystem or "").strip().lower()
+    if norm in {"pip", "pypi", "python"}:
+        return "python"
+    if norm in {"npm", "node"}:
+        return "npm"
+    if norm in {"maven", "gradle", "java"}:
+        return "java"
+    if norm in {"go", "golang"}:
+        return "go"
+    if norm in {"cargo", "rust"}:
+        return "cargo"
+    if norm in {"gem", "rubygems", "bundler", "ruby"}:
+        return "ruby"
+    if norm in {"nuget", "dotnet"}:
+        return "nuget"
+    return norm or "other"
+
+
+def _created_at_sort_key(value: Any) -> float:
+    """Parse ISO or epoch created_at timestamps for newest-first queue ordering."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) / 1000.0 if value > 10_000_000_000 else float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
 
 
 def _created_at_iso(value: Any) -> str | None:
@@ -149,17 +215,21 @@ def _pending_from_saved_runs(
                 "",
             )
             patch_diff = str((patches.get(plan_id) or {}).get("diff") or "")
+            target_pkg = plan.get("target_package") or plan.get("root_cause_id") or "unknown"
             pending.append(
                 PendingApprovalResponse(
                     id=plan_id,
                     repo=repo,
-                    target_package=plan.get("target_package")
-                    or plan.get("root_cause_id")
-                    or "unknown",
+                    target_package=target_pkg,
                     current_version=current_version,
                     proposed_version=plan.get("target_version") or "N/A",
                     action=str(plan.get("action") or "unknown").upper(),
                     risk_tier=str(plan.get("risk_tier") or "review").upper(),
+                    ecosystem=_infer_approval_ecosystem(
+                        target_pkg,
+                        plan.get("root_cause_id"),
+                        snapshot.get("ecosystem"),
+                    ),
                     reason=reason or "Requires human security review.",
                     rationale=str(plan.get("rationale") or ""),
                     diff=patch_diff or evidence_diff,
@@ -196,7 +266,7 @@ def _is_pending_locally(plan_id: str, repo_path: str) -> bool:
 def _index_run_plan_context(
     runs: list[dict[str, Any]],
 ) -> dict[str, dict[str, str]]:
-    """Index current_version and diff by plan_id from persisted run snapshots."""
+    """Index current_version, diff, and ecosystem by plan_id from persisted run snapshots."""
     context: dict[str, dict[str, str]] = {}
     for run in runs:
         snapshot = run.get("evidence_snapshot")
@@ -235,6 +305,11 @@ def _index_run_plan_context(
             context[pid] = {
                 "current_version": current_version,
                 "diff": patch_diff or evidence_diff,
+                "ecosystem": _infer_approval_ecosystem(
+                    plan.get("target_package"),
+                    plan.get("root_cause_id"),
+                    snapshot.get("ecosystem"),
+                ),
             }
     return context
 
@@ -258,16 +333,22 @@ def get_approval_queue(
             logger.warning("Could not read the configured Supabase approval queue")
             queue.supabase_status = "unavailable"
 
-        runs = default_run_store.list_runs(limit=100)
-        if repo_path:
-            runs = [
-                run for run in runs
-                if isinstance(run.get("repo_path"), str) and _same_repo(run["repo_path"], repo_path)
-            ]
-        queue.recorded_pending_runs = sum(
-            1 for run in runs if run.get("terminal_status") == "pending_approval"
-        )
-        plan_context = _index_run_plan_context(runs)
+        try:
+            count_fn = getattr(store, "count_pending_runs", None)
+            if callable(count_fn):
+                queue.recorded_pending_runs = count_fn(repo_path)
+            else:
+                raise SupabaseStoreError("count_pending_runs unavailable on store")
+        except SupabaseStoreError:
+            runs = default_run_store.list_runs(limit=20)
+            if repo_path:
+                runs = [
+                    run for run in runs
+                    if isinstance(run.get("repo_path"), str) and _same_repo(run["repo_path"], repo_path)
+                ]
+            queue.recorded_pending_runs = sum(
+                1 for run in runs if run.get("terminal_status") == "pending_approval"
+            )
 
         for record in records:
             plan_id = record.get("plan_id")
@@ -276,34 +357,43 @@ def get_approval_queue(
             if not plan_id or key in seen_ids:
                 continue
             seen_ids.add(key)
-            extra = plan_context.get(str(plan_id), {})
+            target_pkg = (
+                record.get("target_package")
+                or record.get("root_cause_id")
+                or "unknown"
+            )
             pending.append(
                 PendingApprovalResponse(
                     id=str(plan_id),
                     approval_request_id=record.get("approval_request_id"),
                     repo=repo,
-                    target_package=record.get("target_package")
-                    or record.get("root_cause_id")
-                    or "unknown",
-                    current_version=record.get("current_version")
-                    or extra.get("current_version")
-                    or "unknown",
+                    target_package=target_pkg,
+                    current_version=record.get("current_version") or "unknown",
                     proposed_version=record.get("target_version") or "N/A",
                     action=str(record.get("action", "BUMP")).upper(),
                     risk_tier=str(record.get("risk_tier", "REVIEW")).upper(),
+                    ecosystem=_infer_approval_ecosystem(
+                        target_pkg,
+                        record.get("root_cause_id"),
+                        record.get("ecosystem"),
+                    ),
                     reason=record.get("policy_reason") or "Requires human security review.",
                     rationale=record.get("rationale") or "",
-                    diff=record.get("diff") or extra.get("diff") or "",
+                    diff=record.get("diff") or "",
                     required_groups=record.get("required_groups") or [],
                     satisfied_groups=record.get("satisfied_groups") or [],
                     created_at=record.get("created_at"),
                 )
             )
+        pending.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
         queue.plans = pending
         return queue
 
     # Offline / test fallback when Supabase is not configured
-    runs = default_run_store.list_runs(limit=5000)
+    try:
+        runs = default_run_store.list_runs(limit=500, include_evidence=True)
+    except TypeError:
+        runs = default_run_store.list_runs(limit=500)
     if repo_path:
         runs = [
             run for run in runs
@@ -365,13 +455,16 @@ def get_approval_queue(
                             ),
                             "unknown",
                         )
+                        target_pkg = (
+                            p_dict.get("target_package")
+                            or p_dict.get("root_cause_id")
+                            or "unknown"
+                        )
                         pending.append(
                             PendingApprovalResponse(
                                 id=p_id,
                                 repo=target_repo,
-                                target_package=p_dict.get("target_package")
-                                or p_dict.get("root_cause_id")
-                                or "unknown",
+                                target_package=target_pkg,
                                 current_version=p_dict.get("installed_version")
                                 or installed_version,
                                 proposed_version=p_dict.get("target_version")
@@ -380,21 +473,178 @@ def get_approval_queue(
                                 risk_tier=str(
                                     p_dict.get("risk_tier", "REVIEW")
                                 ).upper(),
+                                ecosystem=_infer_approval_ecosystem(
+                                    target_pkg,
+                                    p_dict.get("root_cause_id"),
+                                    st_data.get("ecosystem"),
+                                ),
                                 reason=policy_reason
                                 or "Requires human security review.",
                                 rationale=p_dict.get("rationale") or "",
                                 diff=diff_snippet,
+                                created_at=_created_at_iso(p_state_f.stat().st_mtime),
                             )
                         )
             except (OSError, ApiSecurityError, json.JSONDecodeError, TypeError, AttributeError) as exc:
                 logger.debug("Could not read pending state file %s: %s", p_state_f, exc)
 
+    pending.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
     queue.plans = pending
     return queue
 
 
 def list_pending_approvals(repo_path: str | None = None) -> list[PendingApprovalResponse]:
     return get_approval_queue(repo_path).plans
+
+
+def get_approval_summary(
+    repo_path: str | None = None,
+) -> PendingApprovalSummaryListResponse:
+    """Return lightweight pending approval summaries (<1 KB under normal conditions)."""
+    store = SupabaseStore.from_env()
+    if store is not None:
+        response = PendingApprovalSummaryListResponse(
+            organization_slug=store.config.organization_slug
+        )
+        try:
+            records = store.list_pending_summaries(repo_path)
+            response.supabase_status = "checked"
+        except SupabaseStoreError:
+            logger.warning("Could not read Supabase pending approval summaries")
+            response.supabase_status = "unavailable"
+            records = []
+
+        try:
+            response.recorded_pending_runs = store.count_pending_runs(repo_path)
+        except SupabaseStoreError:
+            response.recorded_pending_runs = 0
+
+        items: list[PendingApprovalSummaryItem] = []
+        seen: set[tuple[str, str]] = set()
+        for record in records:
+            plan_id = record.get("plan_id")
+            repo = record.get("repository_key") or repo_path or "workspace"
+            key = (repo, str(plan_id))
+            if not plan_id or key in seen:
+                continue
+            seen.add(key)
+            target_pkg = (
+                record.get("target_package")
+                or record.get("root_cause_id")
+                or "unknown"
+            )
+            items.append(
+                PendingApprovalSummaryItem(
+                    id=str(plan_id),
+                    approval_request_id=record.get("approval_request_id"),
+                    repo=repo,
+                    run_id=record.get("run_id"),
+                    target_package=target_pkg,
+                    current_version=record.get("current_version") or "unknown",
+                    proposed_version=record.get("target_version") or "N/A",
+                    action=str(record.get("action") or "BUMP").upper(),
+                    risk_tier=str(record.get("risk_tier") or "REVIEW").upper(),
+                    ecosystem=_infer_approval_ecosystem(
+                        target_pkg,
+                        record.get("root_cause_id"),
+                        record.get("ecosystem"),
+                    ),
+                    required_groups=record.get("required_groups") or [],
+                    satisfied_groups=record.get("satisfied_groups") or [],
+                    created_at=record.get("created_at"),
+                )
+            )
+        items.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
+        response.plans = items
+        response.count = len(items)
+        return response
+
+    full_queue = get_approval_queue(repo_path=repo_path)
+    summary_items = [
+        PendingApprovalSummaryItem(
+            id=plan.id,
+            approval_request_id=plan.approval_request_id,
+            repo=plan.repo,
+            target_package=plan.target_package,
+            current_version=plan.current_version,
+            proposed_version=plan.proposed_version,
+            action=plan.action,
+            risk_tier=plan.risk_tier,
+            ecosystem=plan.ecosystem,
+            required_groups=plan.required_groups,
+            satisfied_groups=plan.satisfied_groups,
+            created_at=plan.created_at,
+        )
+        for plan in full_queue.plans
+    ]
+    return PendingApprovalSummaryListResponse(
+        plans=summary_items,
+        count=len(summary_items),
+        supabase_status=full_queue.supabase_status,
+        organization_slug=full_queue.organization_slug,
+        recorded_pending_runs=full_queue.recorded_pending_runs,
+    )
+
+
+def get_approval_detail(
+    plan_id: str,
+    repo_path: str | None = None,
+) -> PendingApprovalDetailResponse | None:
+    """Fetch full details (reason, rationale, diff, decisions) for a single approval plan."""
+    store = SupabaseStore.from_env()
+    if store is not None:
+        try:
+            detail = store.get_approval_detail(plan_id, repo_path=repo_path)
+            if detail:
+                target_pkg = str(detail.get("targetPackage") or "unknown")
+                decisions = [
+                    ApprovalDecisionHistoryItem(
+                        reviewer=str(d.get("reviewer") or ""),
+                        reviewer_group=str(d.get("reviewerGroup") or "security"),
+                        approved=bool(d.get("approved")),
+                        reason=str(d.get("reason") or ""),
+                        created_at=d.get("createdAt"),
+                    )
+                    for d in (detail.get("decisions") or [])
+                    if isinstance(d, dict)
+                ]
+                return PendingApprovalDetailResponse(
+                    id=str(detail.get("id") or plan_id),
+                    approval_request_id=detail.get("approvalRequestId"),
+                    repo=str(detail.get("repo") or repo_path or "workspace"),
+                    run_id=detail.get("runId"),
+                    target_package=target_pkg,
+                    current_version=str(detail.get("currentVersion") or "unknown"),
+                    proposed_version=str(detail.get("proposedVersion") or "N/A"),
+                    action=str(detail.get("action") or "BUMP").upper(),
+                    risk_tier=str(detail.get("riskTier") or "REVIEW").upper(),
+                    ecosystem=_infer_approval_ecosystem(
+                        target_pkg,
+                        None,
+                        detail.get("ecosystem"),
+                    ),
+                    reason=str(detail.get("reason") or "Requires human security review."),
+                    rationale=str(detail.get("rationale") or ""),
+                    diff=str(detail.get("diff") or ""),
+                    status=str(detail.get("status") or "pending"),
+                    required_groups=detail.get("requiredGroups") or [],
+                    satisfied_groups=detail.get("satisfiedGroups") or [],
+                    decisions=decisions,
+                    created_at=detail.get("createdAt"),
+                )
+        except SupabaseStoreError as exc:
+            logger.warning("Could not fetch Supabase approval detail for %s: %s", plan_id, exc)
+            return None
+
+    full_queue = get_approval_queue(repo_path=repo_path)
+    match = next((p for p in full_queue.plans if p.id == plan_id), None)
+    if match is None:
+        return None
+    return PendingApprovalDetailResponse(
+        **match.model_dump(),
+        status="pending",
+        decisions=[],
+    )
 
 
 def _resume_after_approval(

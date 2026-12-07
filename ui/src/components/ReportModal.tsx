@@ -4,6 +4,7 @@ Interactive modal dialog rendering structured remediation report and raw markdow
 */
 
 import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { ErrorBoundary } from './ErrorBoundary';
 import { IconCheck, IconCopy, IconFileText } from './Icons';
 
 const ReportMarkdown = lazy(() => import('./ReportMarkdown'));
@@ -119,9 +120,25 @@ export const ReportModal: React.FC<ReportModalProps> = ({
         ) : activeTab === 'rendered' ? (
           <div className="report-markdown max-w-3xl mx-auto">
             {markdown.trim() ? (
-              <Suspense fallback={<p role="status" className="empty-state panel-caption">Loading report preview…</p>}>
-                <ReportMarkdown markdown={markdown} />
-              </Suspense>
+              <ErrorBoundary
+                fallback={() => (
+                  <div className="space-y-3">
+                    <div className="dashboard-notice flex flex-wrap items-center justify-between gap-2">
+                      <span>Could not load formatted preview (reload the page if a new UI build was deployed). Showing raw markdown.</span>
+                      <button type="button" className="dashboard-button text-xs min-h-[30px] py-1 px-2.5" onClick={() => window.location.reload()}>
+                        Reload page
+                      </button>
+                    </div>
+                    <pre className="bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-xs overflow-x-auto leading-relaxed">
+                      {markdown}
+                    </pre>
+                  </div>
+                )}
+              >
+                <Suspense fallback={<p role="status" className="empty-state panel-caption">Loading report preview…</p>}>
+                  <ReportMarkdown markdown={markdown} />
+                </Suspense>
+              </ErrorBoundary>
             ) : <p className="empty-state panel-caption">No report content available for run {runId}.</p>}
           </div>
         ) : (

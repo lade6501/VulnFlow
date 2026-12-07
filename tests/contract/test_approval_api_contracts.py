@@ -28,6 +28,16 @@ def test_approval_request_defaults_and_rejects_unknown_fields() -> None:
             {"reviewer": "vp@example.com", "unexpected": True}
         )
 
+    with pytest.raises(ValidationError):
+        ApprovalDecisionRequest.model_validate(
+            {"reviewer": "vp@example.com", "approved": True, "reason": "   "}
+        )
+
+    with pytest.raises(ValidationError):
+        ApprovalDecisionRequest.model_validate(
+            {"reviewer": "vp@example.com", "approved": False}
+        )
+
 
 def test_pending_approval_response_preserves_frontend_aliases() -> None:
     plan = PendingApprovalResponse(
