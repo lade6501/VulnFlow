@@ -41,6 +41,7 @@ class VerifierAgent:
         branch: str | None = None,
         *,
         baseline_scan: dict[str, Any] | None = None,
+        findings_out: Optional[List[Dict[str, Any]]] = None,
     ) -> VerificationResult:
         """
         Verify that remediation resolved findings using scan_diff and manifest policy recheck.
@@ -86,10 +87,17 @@ class VerifierAgent:
             scan_complete = bool(scan_result.get("executed") and scan_result.get("complete"))
             scan_error = scan_result.get("error")
             scan_revision = scan_result.get("revision")
+            raw_scan_findings = [
+                item
+                for item in scan_result.get("findings", [])
+                if isinstance(item, dict)
+            ]
+            if findings_out is not None:
+                findings_out.extend(raw_scan_findings)
             after_ids = [
                 str(item.get("id"))
-                for item in scan_result.get("findings", [])
-                if isinstance(item, dict) and item.get("id")
+                for item in raw_scan_findings
+                if item.get("id")
             ]
             scanned_dependencies = [
                 item

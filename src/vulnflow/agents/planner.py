@@ -41,7 +41,11 @@ from vulnflow.llm.base import (
 from vulnflow.mcp_servers.policy_server import policy_candidates, policy_check
 from vulnflow.mcp_servers.registry_server import registry_check
 from vulnflow.observability.audit_log import audit_logger
-from vulnflow.policy.engine import is_prerelease, parse_version_tuple
+from vulnflow.policy.engine import (
+    extract_version_tokens,
+    is_prerelease,
+    parse_version_tuple,
+)
 
 logger = logging.getLogger("vulnflow.agents.planner")
 
@@ -265,11 +269,9 @@ class PlannerAgent:
         for f in findings:
             finding_ids.append(f.id)
             cve_list.extend(f.cve)
-            for v_entry in f.fix_versions:
-                for sub_v in str(v_entry).replace(",", " ").split():
-                    clean_v = sub_v.strip()
-                    if clean_v and clean_v not in all_fix_versions:
-                        all_fix_versions.append(clean_v)
+            for clean_v in extract_version_tokens(list(f.fix_versions)):
+                if clean_v not in all_fix_versions:
+                    all_fix_versions.append(clean_v)
 
         # Sort candidate versions: prioritize stable releases over pre-releases (alphas, betas, RCs)
         stable_candidates = [v for v in all_fix_versions if not is_prerelease(v)]
@@ -334,18 +336,30 @@ class PlannerAgent:
             )
 
         # Determine target version with registry availability check (F14):
-        # 1. Prefer approved stable candidate if available in registry
-        # 2. Prefer unapproved stable candidate over pre-release versions
+        # 1. Prefer registry-confirmed candidates over unconfirmed offline fallbacks
+        # 2. Prefer approved stable candidate over unapproved or pre-release versions
         # 3. Only propose pre-release if no stable fix exists
-        available_approved = [
-            v
-            for v in approved_candidates
-            if registry_check(full_package, v, ecosystem).get("available", True)
+        reg_cache: dict[str, dict[str, Any]] = {}
+
+        def _reg(ver: str) -> dict[str, Any]:
+            if ver not in reg_cache:
+                reg_cache[ver] = registry_check(full_package, ver, ecosystem)
+            return reg_cache[ver]
+
+        def _is_available(ver: str) -> bool:
+            return bool(_reg(ver).get("available", True))
+
+        def _is_confirmed(ver: str) -> bool:
+            res = _reg(ver)
+            return bool(res.get("available", True)) and bool(res.get("confirmed", False))
+
+        confirmed_approved = [v for v in approved_candidates if _is_confirmed(v)]
+        confirmed_all = [v for v in all_fix_versions if _is_confirmed(v)]
+        available_approved = confirmed_approved or [
+            v for v in approved_candidates if _is_available(v)
         ]
-        available_all = [
-            v
-            for v in all_fix_versions
-            if registry_check(full_package, v, ecosystem).get("available", True)
+        available_all = confirmed_all or [
+            v for v in all_fix_versions if _is_available(v)
         ]
 
         requires_approval = False

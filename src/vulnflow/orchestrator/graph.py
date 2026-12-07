@@ -260,18 +260,16 @@ class VulnFlowWorkflow:
                     )
                     return state
 
-                # 7. Fix & Test loop
+                # 7. Fix, Test & Verify loop (retries on either test failure or verify CVE findings)
                 while True:
                     state = self._run_node("fix", state, deadline=deadline)
                     state = self._run_node("test", state, deadline=deadline)
                     route = route_after_test(state)
 
-                    if route == "verify":
-                        break
-                    elif route == "fix":
+                    if route == "fix":
                         logger.warning("Test failed; retrying fix iteration %d", state.retry_count)
                         continue
-                    else:  # route == "exception"
+                    if route != "verify":  # route == "exception"
                         state = self._run_node("exception", state, deadline=deadline)
                         langsmith_tracer.end_workflow_run(
                             state.run_id,
@@ -280,12 +278,19 @@ class VulnFlowWorkflow:
                         )
                         return state
 
-                # 8. Verification rescan must complete before any remote PR side effect.
-                state = self._run_node("verify", state, deadline=deadline)
-
-                # 9. Create a PR only from verified branch evidence.
-                if route_after_verify(state) == "pr":
-                    state = self._run_node("pr", state, deadline=deadline)
+                    # 8. Verification rescan must complete before any remote PR side effect.
+                    state = self._run_node("verify", state, deadline=deadline)
+                    verify_route = route_after_verify(state)
+                    if verify_route == "fix":
+                        logger.warning(
+                            "Verification failed; retrying with alternative confirmed version (iteration %d)",
+                            state.retry_count,
+                        )
+                        continue
+                    # 9. Create PRs only for branches with verified evidence.
+                    if verify_route == "pr":
+                        state = self._run_node("pr", state, deadline=deadline)
+                    break
 
                 findings_resolved = len({
                     finding_id
@@ -416,6 +421,9 @@ def build_graph() -> Any:
             # Evaluate on a shallow copy so LangGraph state updates happen cleanly in _prepare_retry_node.
             return route_after_test(copy.copy(st))
 
+        def _lg_route_after_verify(st: VulnFlowState) -> str:
+            return route_after_verify(copy.copy(st))
+
         workflow.add_node("retry", _prepare_retry_node)
 
         def route_entry(st: VulnFlowState) -> str:
@@ -460,8 +468,8 @@ def build_graph() -> Any:
         workflow.add_edge("retry", "fix")
         workflow.add_conditional_edges(
             "verify",
-            route_after_verify,
-            {"pr": "pr", "end": END},
+            _lg_route_after_verify,
+            {"fix": "retry", "pr": "pr", "end": END},
         )
         workflow.add_edge("pr", END)
         workflow.add_edge("exception", END)

@@ -5,11 +5,12 @@ MCP tool server querying npm, PyPI, and Maven registries for package versions.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import urllib.error
 import urllib.request
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from vulnflow.mcp_servers.fastmcp import FastMCP
 
@@ -28,6 +29,21 @@ class RegistryServer:
         self.mcp = mcp
         self._availability_overrides: Dict[str, bool] = {}
 
+    @staticmethod
+    def _normalize_ecosystem(package: str, ecosystem: str = "npm") -> tuple[str, str]:
+        clean_pkg = package.split(":")[-1]
+        eco = ecosystem.lower()
+        prefix = package.split(":", 1)[0].lower() if ":" in package else ""
+        if prefix in {"pip", "pypi", "python"}:
+            eco = "pypi"
+        elif prefix in {"npm", "maven"}:
+            eco = prefix
+        elif eco in {"pip", "python"}:
+            eco = "pypi"
+        elif eco == "node":
+            eco = "npm"
+        return clean_pkg, eco
+
     def set_availability(self, package: str, version: str, available: bool) -> None:
         """Allow setting availability for testing or offline simulations."""
         clean_pkg = package.split(":")[-1]
@@ -44,13 +60,7 @@ class RegistryServer:
         ecosystem: str = "npm",
     ) -> Dict[str, Any]:
         """MCP tool: registry_check - Confirms that the target version exists in registry."""
-        clean_pkg = package.split(":")[-1]
-        eco = ecosystem.lower()
-        prefix = package.split(":", 1)[0].lower() if ":" in package else ""
-        if prefix in {"pip", "pypi", "python"}:
-            eco = "pypi"
-        elif prefix in {"npm", "maven"}:
-            eco = prefix
+        clean_pkg, eco = self._normalize_ecosystem(package, ecosystem)
 
         logger.info("Executing registry_check for %s@%s in %s", clean_pkg, version, eco)
 
@@ -141,6 +151,39 @@ class RegistryServer:
 
         return {"available": True, "confirmed": False, "ecosystem": eco, "package": clean_pkg, "version": version, "reason": "Registry verification unavailable"}
 
+    def latest_version(
+        self,
+        package: str,
+        ecosystem: str = "npm",
+    ) -> Optional[str]:
+        """Fetch the latest published stable version from upstream npm or PyPI."""
+        clean_pkg, eco = self._normalize_ecosystem(package, ecosystem)
+
+        if eco == "npm":
+            url = f"https://registry.npmjs.org/{clean_pkg}/latest"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "VulnFlow-Registry/1.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        ver = data.get("version") if isinstance(data, dict) else None
+                        return str(ver).strip() if ver else None
+            except Exception:
+                return None
+        elif eco in {"pip", "pypi", "python"}:
+            url = f"https://pypi.org/pypi/{clean_pkg}/json"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "VulnFlow-Registry/1.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        info = data.get("info") if isinstance(data, dict) else None
+                        ver = info.get("version") if isinstance(info, dict) else None
+                        return str(ver).strip() if ver else None
+            except Exception:
+                return None
+        return None
+
 
 registry_server = RegistryServer()
 
@@ -151,6 +194,10 @@ registry_server = RegistryServer()
 )
 def registry_check(package: str, version: str, ecosystem: str = "npm") -> Dict[str, Any]:
     return registry_server.registry_check(package, version, ecosystem)
+
+
+def latest_version(package: str, ecosystem: str = "npm") -> Optional[str]:
+    return registry_server.latest_version(package, ecosystem)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,7 @@ class VulnFlowState:
     audit_events: List[Dict[str, Any]] = field(default_factory=list)
     retry_count: int = 0
     max_retries: int = field(default_factory=_default_max_retries)
+    tried_versions: Dict[str, List[str]] = field(default_factory=dict)
 
     # Exit status & reporting
     reconcile_outcome: Optional[str] = None
@@ -115,6 +116,7 @@ class VulnFlowState:
             "audit_events_count": len(self.audit_events),
             "retry_count": self.retry_count,
             "max_retries": self.max_retries,
+            "tried_versions": self.tried_versions,
             "auto_approve": self.auto_approve,
             "reconcile_outcome": self.reconcile_outcome,
             "reconcile_outcomes": self.reconcile_outcomes,
@@ -178,6 +180,12 @@ class VulnFlowState:
             state.retry_count = data["retry_count"]
         if "max_retries" in data:
             state.max_retries = data["max_retries"]
+        if "tried_versions" in data and isinstance(data["tried_versions"], dict):
+            state.tried_versions = {
+                str(k): [str(v) for v in vs]
+                for k, vs in data["tried_versions"].items()
+                if isinstance(vs, list)
+            }
         if "auto_approve" in data:
             state.auto_approve = bool(data["auto_approve"])
         if "reconcile_outcome" in data:

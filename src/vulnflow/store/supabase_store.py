@@ -170,16 +170,16 @@ def approval_identity(
 
 
 def plan_fingerprint(plan: RemediationPlan) -> str:
-    """Compute or return the plan fingerprint used to detect plan/finding changes."""
+    """Compute or return the plan fingerprint used to detect material plan changes."""
     if getattr(plan, "fingerprint", None):
         return str(plan.fingerprint)
+    # Exclude finding_ids because finding IDs depend on the checkout directory path.
     payload = {
         "schema": 1,
         "target_package": (plan.target_package or "").strip().lower(),
         "target_version": (plan.target_version or "").strip(),
         "action": str(_enum_value(plan.action)).lower(),
         "risk_tier": str(_enum_value(plan.risk_tier)).lower(),
-        "finding_ids": sorted(str(fid) for fid in (plan.finding_ids or []) if fid),
         "issue_references": _stable_issue_references(plan),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)

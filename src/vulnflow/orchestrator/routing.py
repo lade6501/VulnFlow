@@ -110,10 +110,18 @@ def route_after_test(state: VulnFlowState) -> str:
 
 
 def route_after_verify(state: VulnFlowState) -> str:
-    """Open a PR only after every branch has real successful verification evidence."""
+    """Retry verification failures with another confirmed version, or open PRs for verified branches."""
+    if (
+        state.mode in {"pr", "dry-run"}
+        and state.verification_results
+        and state.retry_count < state.max_retries
+        and any(bool(result.get("retry_available", False)) for result in state.verification_results)
+    ):
+        state.retry_count += 1
+        return "fix"
     if state.mode != "pr":
         return "end"
-    if state.verification_results and all(
+    if state.verification_results and any(
         bool(result.get("verified", False)) for result in state.verification_results
     ):
         return "pr"
