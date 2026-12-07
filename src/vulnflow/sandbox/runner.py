@@ -39,14 +39,25 @@ class SandboxRunner:
             cwd=checkout, check=True, capture_output=True, text=True, timeout=10,
         ).stdout.strip()
 
+    @staticmethod
+    def online_npm_install_enabled() -> bool:
+        """Return True when opt-in online `--ignore-scripts` npm installs are enabled."""
+        return os.getenv("VULNFLOW_SANDBOX_ALLOW_ONLINE_NPM_INSTALL", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+
     def run_command(
         self,
         command: List[str],
         cwd: Path,
         timeout: Optional[float] = None,
         env_overrides: Optional[Dict[str, str]] = None,
+        allow_network: bool = False,
     ) -> Tuple[int, str, str]:
-        """Execute repository code in an offline container with a disposable checkout."""
+        """Execute repository code in an isolated container with a disposable checkout."""
         exec_timeout = timeout or self.default_timeout
         docker = shutil.which("docker")
         image = os.getenv("VULNFLOW_BUILD_SANDBOX_IMAGE", "").strip()
@@ -56,6 +67,8 @@ class SandboxRunner:
             checkout_owner = cwd.stat()
         except OSError as exc:
             return 1, "", f"Could not inspect the sandbox checkout: {exc}"
+        use_online_network = bool(allow_network and self.online_npm_install_enabled())
+        network_mode = "bridge" if use_online_network else "none"
         container_name = f"vulnflow-check-{uuid.uuid4().hex}"
         container_env = {"HOME": "/tmp", "NODE_ENV": "test", "CI": "true"}
         if env_overrides:
@@ -63,7 +76,7 @@ class SandboxRunner:
         invocation = [
             docker, "run", "--rm", "--name", container_name, "--pull=never",
             "--user", f"{checkout_owner.st_uid}:{checkout_owner.st_gid}",
-            "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            f"--network={network_mode}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--memory=1g", "--pids-limit=256", "--cpus=2",
             "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
             "--mount", f"type=bind,source={cwd},target=/workspace",
@@ -181,15 +194,29 @@ class SandboxRunner:
             "output": message,
         }
 
-    def npm_offline(self, checkout: Path, *args: str, timeout: float | None = None) -> Tuple[int, str, str]:
+    def npm_command(
+        self,
+        checkout: Path,
+        *args: str,
+        allow_online: bool = False,
+        timeout: float | None = None,
+    ) -> Tuple[int, str, str]:
+        use_online = bool(allow_online and self.online_npm_install_enabled())
+        if use_online and "--ignore-scripts" not in args:
+            raise ValueError("Online npm execution requires --ignore-scripts")
         return self.run_command(
             [
                 "sh", "-ec",
                 'if [ -d /opt/npm-cache ]; then cp -R /opt/npm-cache /tmp/.npm; fi; exec npm "$@"',
                 "vulnflow-npm", *args,
             ],
-            checkout, timeout=timeout,
+            checkout,
+            timeout=timeout,
+            allow_network=use_online,
         )
+
+    def npm_offline(self, checkout: Path, *args: str, timeout: float | None = None) -> Tuple[int, str, str]:
+        return self.npm_command(checkout, *args, allow_online=False, timeout=timeout)
 
     def _execute_npm(self, checkout: Path, timeout: float | None) -> Dict[str, Any]:
         pkg_path = checkout / "package.json"
@@ -219,9 +246,20 @@ class SandboxRunner:
         if has_dependencies:
             if not any((checkout / name).is_file() for name in ("package-lock.json", "npm-shrinkwrap.json")):
                 return self._failure("A committed npm lockfile is required for dependency verification")
-            code, stdout, stderr = self.npm_offline(
-                checkout, "ci", "--offline", "--ignore-scripts", timeout=timeout,
-            )
+            if self.online_npm_install_enabled():
+                code, stdout, stderr = self.npm_command(
+                    checkout,
+                    "ci",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                    allow_online=True,
+                    timeout=timeout,
+                )
+            else:
+                code, stdout, stderr = self.npm_offline(
+                    checkout, "ci", "--offline", "--ignore-scripts", timeout=timeout,
+                )
             if code != 0:
                 return self._failure(f"Locked dependency installation failed: {stdout}{stderr}")
         outputs: list[str] = []

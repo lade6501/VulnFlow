@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from vulnflow.core.redaction import redact_secrets
 from vulnflow.mcp_servers.fastmcp import FastMCP
 from vulnflow.sandbox.runner import SandboxRunner, default_sandbox
 
@@ -46,8 +47,19 @@ class BuildServer:
             repo_path, ecosystem=ecosystem, branch=branch
         )
 
+    @staticmethod
+    def _summarize_npm_error(stdout: str, stderr: str) -> str:
+        combined = "\n".join(part.strip() for part in (stderr, stdout) if part and part.strip())
+        if not combined:
+            return ""
+        lines = [line.strip() for line in combined.splitlines() if line.strip()]
+        tail = redact_secrets(" | ".join(lines[-5:]))
+        if len(tail) > 400:
+            tail = "..." + tail[-397:]
+        return tail
+
     def npm_update_lock(self, repo: str) -> Dict[str, Any]:
-        """Resolve an existing lockfile offline without executing dependency scripts."""
+        """Resolve an existing lockfile without executing dependency scripts."""
         root = Path(repo).resolve()
         manifest = root / "package.json"
         lock = next(
@@ -64,12 +76,34 @@ class BuildServer:
                 checkout = Path(tmp_dir).resolve()
                 shutil.copyfile(manifest, checkout / manifest.name)
                 shutil.copyfile(lock, checkout / lock.name)
-                code, _, _ = self.sandbox.npm_offline(
-                    checkout, "install", "--package-lock-only", "--offline",
-                    "--ignore-scripts", "--no-audit", "--no-fund",
-                )
+                if self.sandbox.online_npm_install_enabled():
+                    code, stdout, stderr = self.sandbox.npm_command(
+                        checkout,
+                        "install",
+                        "--package-lock-only",
+                        "--ignore-scripts",
+                        "--no-audit",
+                        "--no-fund",
+                        allow_online=True,
+                    )
+                    mode_label = "Online"
+                else:
+                    code, stdout, stderr = self.sandbox.npm_offline(
+                        checkout,
+                        "install",
+                        "--package-lock-only",
+                        "--offline",
+                        "--ignore-scripts",
+                        "--no-audit",
+                        "--no-fund",
+                    )
+                    mode_label = "Offline"
                 if code != 0:
-                    return {"status": "failed", "error": "Offline npm lockfile resolution failed"}
+                    detail = self._summarize_npm_error(stdout, stderr)
+                    message = f"{mode_label} npm lockfile resolution failed"
+                    if detail:
+                        message = f"{message}: {detail}"
+                    return {"status": "failed", "error": message}
                 updated = checkout / lock.name
                 if updated.is_symlink() or not updated.is_file():
                     return {"status": "failed", "error": "npm did not return a regular lockfile"}
@@ -77,7 +111,7 @@ class BuildServer:
                     return {"status": "unchanged"}
                 shutil.copyfile(updated, lock)
                 return {"status": "updated", "file": lock.name}
-        except OSError:
+        except (OSError, ValueError):
             return {"status": "failed", "error": "Could not prepare the npm lockfile"}
 
 

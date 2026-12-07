@@ -185,11 +185,17 @@ RUN npm ci --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache \
     && for spec in $NPM_CACHE_SPECS; do npm cache add --cache /opt/npm-cache -- "$spec" || exit 1; done
 ```
 
-If a plan needs a version outside the lockfile, add its exact package version and any additional
-dependencies to the `VULNFLOW_NPM_CACHE_SPECS` Actions variable as space-separated
-`package@version` entries before resuming. Use a real test script. Missing packages, failed tests,
-or residual findings leave verification unsuccessful. VulnFlow pushes only the verified commit when
-publication succeeds.
+If a plan needs a version outside the lockfile, either:
+
+- Add its exact package version and any additional dependencies to the `VULNFLOW_NPM_CACHE_SPECS`
+  Actions variable as space-separated `package@version` entries before resuming, **or**
+- Set `VULNFLOW_SANDBOX_ALLOW_ONLINE_NPM_INSTALL: "true"` in the workflow environment so
+  VulnFlow runs lockfile resolution (`npm install --package-lock-only --ignore-scripts`) and
+  `npm ci --ignore-scripts` with outbound network access (no lifecycle scripts run and no
+  CI secrets are mounted), while keeping `npm run build` and `npm test` on `--network=none`.
+
+Use a real test script. Missing packages, failed tests, or residual findings leave verification
+unsuccessful. VulnFlow pushes only the verified commit when publication succeeds.
 
 If you already maintain a sandbox image, replace the image build step with a pull for that
 image and set `VULNFLOW_BUILD_SANDBOX_IMAGE` to its local tag or digest. The image needs the
