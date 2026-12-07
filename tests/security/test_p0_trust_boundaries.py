@@ -417,6 +417,42 @@ def test_repository_command_requires_offline_container(tmp_path: Path, monkeypat
     assert command[-4:] == ["--entrypoint", "npm", "trusted-build-image", "test"]
 
 
+def test_online_npm_install_scopes_network_to_ignore_scripts_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VULNFLOW_BUILD_SANDBOX_IMAGE", "trusted-build-image")
+    monkeypatch.setenv("VULNFLOW_SANDBOX_ALLOW_ONLINE_NPM_INSTALL", "true")
+    runner = SandboxRunner()
+    with (
+        patch("vulnflow.sandbox.runner.shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "vulnflow.sandbox.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, "ok", ""),
+        ) as run,
+    ):
+        assert runner.run_command(["npm", "test"], tmp_path)[0] == 0
+        test_command = run.call_args.args[0]
+        assert "--network=none" in test_command
+
+        with pytest.raises(ValueError, match="--ignore-scripts"):
+            runner.npm_command(tmp_path, "ci", allow_online=True)
+
+        assert (
+            runner.npm_command(
+                tmp_path,
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                allow_online=True,
+            )[0]
+            == 0
+        )
+        install_command = run.call_args.args[0]
+        assert "--network=bridge" in install_command
+        assert "--cap-drop=ALL" in install_command
+        assert "--pull=never" in install_command
+
+
 def test_workflow_publishes_only_after_verified_branch_evidence(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     manifest = tmp_path / "package.json"
