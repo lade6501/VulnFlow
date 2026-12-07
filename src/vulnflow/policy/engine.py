@@ -28,6 +28,27 @@ def is_prerelease(v_str: str) -> bool:
     return bool(re.search(r"[-._]?(alpha|beta|rc|dev|preview|pre|snapshot|b\d+|a\d+)", lower))
 
 
+_VERSION_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)*(?:[-+._]?[0-9A-Za-z.-]+)?$")
+
+
+def extract_version_tokens(raw_values: list[object]) -> list[str]:
+    """Extract candidate version strings from scanner fix fields, skipping upper-bound clauses."""
+    tokens: list[str] = []
+    for entry in raw_values:
+        for clause in re.split(r"[,;]+", str(entry)):
+            clause_str = clause.strip()
+            if not clause_str or clause_str.startswith(("<", "!")):
+                continue
+            for part in clause_str.split():
+                item = part.strip()
+                if not item or item.startswith(("<", "!")):
+                    break
+                cleaned = item.lstrip(">~=^ ").lstrip("v")
+                if cleaned and _VERSION_TOKEN_RE.fullmatch(cleaned) and cleaned not in tokens:
+                    tokens.append(cleaned)
+    return tokens
+
+
 def parse_version_tuple(v_str: str) -> tuple[int, int, int]:
     """Parse semver string like '4.17.21' or 'v1.2.3-beta' into (major, minor, patch) integer tuple."""
     clean = re.sub(r"^[v^~>=<! ]+", "", v_str).split("-")[0].split("+")[0]

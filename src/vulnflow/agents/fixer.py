@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from vulnflow.contracts.policy import PolicyStatus
 from vulnflow.contracts.remediation_plan import (
     CodeRefactorProposal,
     RemediationPlan,
@@ -18,9 +19,13 @@ from vulnflow.contracts.remediation_plan import (
 from vulnflow.core.sanitization import delimit_untrusted_content, detect_prompt_injection
 from vulnflow.llm import LLMClient, LLMError, LLMMessage, create_llm_client
 from vulnflow.mcp_servers.git_server import git_server
-from vulnflow.mcp_servers.policy_server import policy_candidates
-from vulnflow.mcp_servers.registry_server import registry_check
-from vulnflow.policy.engine import parse_version_tuple
+from vulnflow.mcp_servers.policy_server import policy_candidates, policy_check
+from vulnflow.mcp_servers.registry_server import latest_version, registry_check
+from vulnflow.policy.engine import (
+    extract_version_tokens,
+    is_prerelease,
+    parse_version_tuple,
+)
 
 logger = logging.getLogger("vulnflow.agents.fixer")
 
@@ -368,6 +373,97 @@ class FixerAgent:
             f"({first_err}). Adjusting target version to {fallback_version}."
         )
         return plan
+
+    def suggest_verify_retry(
+        self,
+        plan: RemediationPlan,
+        scan_findings: list[dict[str, Any]],
+        *,
+        new_finding_ids: list[str],
+        unresolved_finding_ids: list[str],
+        tried_versions: set[str] | None = None,
+        ecosystem: str = "npm",
+    ) -> str | None:
+        """Select a higher, policy-compliant, registry-confirmed version when verify sees CVEs."""
+        current_target = (plan.target_version or "").strip()
+        if not current_target:
+            return None
+
+        target_package = plan.target_package or plan.root_cause_id
+        pkg_name = target_package.split(":")[-1].lower()
+        prefix = target_package.split(":", 1)[0].lower() if ":" in target_package else ""
+        target_ecosystem = (
+            "PyPI" if prefix in {"pip", "pypi", "python"}
+            else (prefix if prefix in {"npm", "maven"} else ecosystem)
+        )
+        seen = {str(v).strip() for v in (tried_versions or set()) if v}
+        seen.add(current_target)
+        current_tuple = parse_version_tuple(current_target)
+
+        flagged_ids = set(new_finding_ids) | set(unresolved_finding_ids)
+        rescan_candidates: list[str] = []
+        for item in scan_findings:
+            if not isinstance(item, dict):
+                continue
+            item_pkg = str(item.get("package") or "").split(":")[-1].lower()
+            if item.get("id") not in flagged_ids or item_pkg != pkg_name:
+                continue
+            for token in extract_version_tokens(list(item.get("fix_versions") or [])):
+                if token not in seen and token not in rescan_candidates:
+                    rescan_candidates.append(token)
+
+        evidence_candidates: list[str] = []
+        for ev in plan.evidence or []:
+            if not isinstance(ev, dict):
+                continue
+            for token in extract_version_tokens(list(ev.get("fixed_versions") or [])):
+                if token not in seen and token not in rescan_candidates and token not in evidence_candidates:
+                    evidence_candidates.append(token)
+
+        require_policy_approved = bool(
+            plan.policy_result and plan.policy_result.status == PolicyStatus.APPROVED.value
+        )
+        blocked_statuses = {
+            PolicyStatus.BANNED.value,
+            PolicyStatus.LICENSE_DENIED.value,
+            PolicyStatus.DEPRECATED.value,
+        }
+
+        def _pick_confirmed(versions: list[str]) -> str | None:
+            stable = sorted(
+                (v for v in versions if not is_prerelease(v)),
+                key=parse_version_tuple,
+                reverse=True,
+            )
+            prerelease = sorted(
+                (v for v in versions if is_prerelease(v)),
+                key=parse_version_tuple,
+                reverse=True,
+            )
+            for candidate in stable + prerelease:
+                pol = policy_check(target_package, candidate, target_ecosystem)
+                status = str(pol.get("status") or "")
+                if status in blocked_statuses:
+                    continue
+                if require_policy_approved and status != PolicyStatus.APPROVED.value:
+                    continue
+                if registry_check(target_package, candidate, target_ecosystem).get("confirmed", False):
+                    return candidate
+            return None
+
+        raw_pool = [
+            cand
+            for cand in (rescan_candidates + evidence_candidates)
+            if parse_version_tuple(cand) > current_tuple
+        ]
+        chosen = _pick_confirmed(raw_pool)
+        if chosen is not None:
+            return chosen
+
+        latest = latest_version(target_package, target_ecosystem)
+        if latest and latest not in seen and parse_version_tuple(latest) > current_tuple:
+            return _pick_confirmed([latest])
+        return None
 
 
 # Global default instance

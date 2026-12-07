@@ -73,20 +73,20 @@ def compute_plan_key(
 
 
 def compute_plan_fingerprint(plan: RemediationPlan) -> str:
-    """Compute SHA-256 fingerprint of target package, version, action, tier, findings, and refs."""
+    """Compute SHA-256 fingerprint of target package, version, action, tier, and refs."""
     action_val = (
         plan.action.value if isinstance(plan.action, RemediationAction) else str(plan.action).lower()
     )
     tier_val = (
         plan.risk_tier.value if hasattr(plan.risk_tier, "value") else str(plan.risk_tier).lower()
     )
+    # Exclude finding_ids because compute_finding_id hashes the local checkout path.
     payload = {
         "schema": 1,
         "target_package": (plan.target_package or "").strip().lower(),
         "target_version": (plan.target_version or "").strip(),
         "action": action_val,
         "risk_tier": tier_val,
-        "finding_ids": sorted(str(fid) for fid in (plan.finding_ids or []) if fid),
         "issue_references": extract_issue_references(plan),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))

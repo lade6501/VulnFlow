@@ -1409,21 +1409,26 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
     state.current_node = "pr"
     with trace_span("orchestrator.node.pr", {"run_id": state.run_id}):
         prs: list[dict[str, Any]] = []
+        unverified_skipped = 0
         # Group patches by branch to support both single-fix and campaign PRs
         branch_to_patches: dict[str, list[dict[str, Any]]] = {}
         for patch in state.patches:
             branch_to_patches.setdefault(patch["branch"], []).append(patch)
 
         for branch, b_patches in branch_to_patches.items():
+            branch_verifications = [
+                result for result in state.verification_results
+                if result.get("branch") == branch
+            ]
             verification = next(
-                (
-                    result for result in state.verification_results
-                    if result.get("branch") == branch and result.get("verified") is True
-                ),
+                (result for result in branch_verifications if result.get("verified") is True),
                 {},
             )
             if not verification.get("revision"):
-                state.error = "Verified commit evidence is missing for a remediation branch"
+                if branch_verifications:
+                    unverified_skipped += 1
+                else:
+                    state.error = "Verified commit evidence is missing for a remediation branch"
                 continue
             branch_plan_ids = {p["plan_id"] for p in b_patches}
             branch_plans = [p for p in state.approved_plans if p.id in branch_plan_ids]
@@ -1584,6 +1589,9 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
             else:
                 state.terminal_status = "completed"
                 state.exit_code = 0
+        elif prs and not state.error and unverified_skipped > 0:
+            state.terminal_status = "failed_verification"
+            state.exit_code = 30
         else:
             state.terminal_status = "error"
             state.exit_code = 1
@@ -1656,6 +1664,7 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                 for result in state.test_results
                 if result.get("branch") == branch
             ]
+            branch_scan_findings: list[dict[str, Any]] = []
             ver_res = default_verifier_agent.verify_remediation(
                 repo_path=state.repo_path,
                 plans=branch_plans,
@@ -1665,8 +1674,65 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                 scanner=state.scanner,
                 branch=branch,
                 baseline_scan=baseline_scan,
+                findings_out=branch_scan_findings,
             )
-            results.append({"branch": branch, **ver_res.to_dict()})
+            result_dict: dict[str, Any] = {"branch": branch, **ver_res.to_dict()}
+            if (
+                not ver_res.verified
+                and ver_res.scan_complete
+                and ver_res.tests_passed
+                and ver_res.build_success
+                and ver_res.policy_recheck_passed
+                and state.mode in {"pr", "dry-run"}
+                and state.retry_count < state.max_retries
+                and (ver_res.new_finding_ids or (ver_res.remaining_finding_ids is not None and bool(finding_ids & set(ver_res.remaining_finding_ids))))
+            ):
+                remaining_set = set(ver_res.remaining_finding_ids or [])
+                unresolved_ids = sorted(finding_ids & remaining_set)
+                plans_by_id = {p.id: p for p in state.plans}
+                retried_any = False
+                for plan in branch_plans:
+                    if plan.action != RemediationAction.BUMP or not plan.target_version:
+                        continue
+                    tried = set(state.tried_versions.get(plan.id, []))
+                    tried.add(plan.target_version)
+                    state.tried_versions[plan.id] = sorted(tried)
+                    next_version = default_fixer_agent.suggest_verify_retry(
+                        plan,
+                        branch_scan_findings,
+                        new_finding_ids=ver_res.new_finding_ids,
+                        unresolved_finding_ids=unresolved_ids,
+                        tried_versions=tried,
+                        ecosystem=state.ecosystem,
+                    )
+                    if next_version:
+                        prev_version = plan.target_version
+                        plan.target_version = next_version
+                        plan.rationale = (
+                            f"{plan.rationale}\n\n"
+                            f"🔄 Verify Retry #{state.retry_count + 1}: {prev_version} failed post-fix scan "
+                            f"({ver_res.details}). Advancing target version to {next_version}."
+                        )
+                        mirrored = plans_by_id.get(plan.id)
+                        if mirrored is not None and mirrored is not plan:
+                            mirrored.target_version = next_version
+                            mirrored.rationale = plan.rationale
+                        state.append_audit(
+                            "VERIFY_RETRY_TRIGGERED",
+                            "fixer_agent",
+                            {
+                                "plan_id": plan.id,
+                                "branch": branch,
+                                "previous_version": prev_version,
+                                "next_version": next_version,
+                                "new_findings": len(ver_res.new_finding_ids),
+                                "unresolved_findings": len(unresolved_ids),
+                            },
+                        )
+                        retried_any = True
+                if retried_any:
+                    result_dict["retry_available"] = True
+            results.append(result_dict)
             state.append_audit(
                 "RESCAN_EXECUTED", "scan_server",
                 {"branch": branch, "revision": ver_res.revision, "success": ver_res.scan_complete},
@@ -1699,6 +1765,7 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                     "completed" if state.mode == "dry-run" else "verified"
                 )
                 state.exit_code = 0
+                state.blocking_reason = None
             state.append_audit("VERIFICATION_COMPLETED", "verifier_agent", {
                 "branches": state.verification_results
             })
