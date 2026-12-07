@@ -7,8 +7,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from vulnflow.agents.fixer import FixerAgent
 from vulnflow.agents.planner import PlannerAgent
 from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
@@ -21,7 +19,7 @@ from vulnflow.contracts.remediation_plan import (
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.orchestrator.graph import VulnFlowWorkflow
 from vulnflow.orchestrator.identity import compute_plan_fingerprint
-from vulnflow.orchestrator.nodes import pr_node, verify_node
+from vulnflow.orchestrator.nodes import pr_node
 from vulnflow.orchestrator.routing import route_after_verify
 from vulnflow.policy.engine import extract_version_tokens
 from vulnflow.store.supabase_store import plan_fingerprint
