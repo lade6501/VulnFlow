@@ -274,6 +274,25 @@ class ExecutionEvidence(ReportModel):
     rescan: StepState = StepState.NOT_RUN
 
 
+class BranchExecutionDiagnostic(ReportModel):
+    branch: str
+    packages: tuple[str, ...] = ()
+    patch_status: str = "not_run"
+    lockfile_updated: bool = False
+    test_status: str = "not_run"
+    rescan_status: str = "not_run"
+    pr_status: str = "not_run"
+    failure_reason: str | None = None
+    unresolved_findings: tuple[str, ...] = ()
+    new_findings: tuple[str, ...] = ()
+
+
+class ExecutionDiagnostics(ReportModel):
+    pr_blocking_reasons: tuple[str, ...] = ()
+    steps_performed: tuple[str, ...] = ()
+    branch_outcomes: tuple[BranchExecutionDiagnostic, ...] = ()
+
+
 class PullRequestSummary(ReportModel):
     pr_number: int | None = None
     pr_url: str | None = None
@@ -362,6 +381,7 @@ class RunReport(ReportModel):
     provenance: Provenance
     validation_notes: ValidationNotes
     execution_evidence: ExecutionEvidence
+    execution_diagnostics: ExecutionDiagnostics = ExecutionDiagnostics()
     pull_requests: tuple[PullRequestSummary, ...] = ()
     applied_patches: tuple[AppliedPatchSummary, ...] = ()
     remediation_campaigns: tuple[CampaignSummary, ...] = ()

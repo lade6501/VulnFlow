@@ -21,11 +21,13 @@ from vulnflow.contracts.report import (
     AppliedPatchSummary,
     ApprovalDecision,
     ApprovalGroup,
+    BranchExecutionDiagnostic,
     CampaignSummary,
     CompletionStatus,
     DependencyOrigin,
     EvaluatedRule,
     EvidenceAvailability,
+    ExecutionDiagnostics,
     ExecutionEvidence,
     ExecutionMode,
     ExecutiveSummary,
@@ -1627,6 +1629,263 @@ def _build_strategic_decisions(
     return tuple(decisions)
 
 
+def _build_execution_diagnostics(
+    state: VulnFlowState,
+    execution: ExecutionEvidence,
+    prs_data: tuple[PullRequestSummary, ...],
+) -> ExecutionDiagnostics:
+    """Summarize exact steps performed, branch outcomes, and why PR(s) were not opened."""
+    finding_by_id = {f.id: f for f in (state.deduped_findings or state.findings)}
+    plans_by_id = {p.id: p for p in (state.approved_plans or state.plans)}
+    tests_by_branch = {
+        str(item.get("branch")): item
+        for item in state.test_results
+        if isinstance(item, dict) and item.get("branch")
+    }
+    ver_by_branch = {
+        str(item.get("branch")): item
+        for item in state.verification_results
+        if isinstance(item, dict) and item.get("branch")
+    }
+    prs_by_branch = {pr.branch: pr for pr in prs_data if pr.branch}
+
+    lockfile_branches = {
+        str(payload.get("branch"))
+        for payload in _event_payloads(state, "LOCKFILE_UPDATED")
+        if payload.get("branch")
+    }
+    pr_failed_by_branch: dict[str, str] = {
+        str(payload.get("branch")): redact_report_text(str(payload.get("error") or "PR creation failed"))
+        for payload in _event_payloads(state, "PR_CREATION_FAILED")
+        if payload.get("branch")
+    }
+
+    patches_by_branch: dict[str, list[dict[str, Any]]] = {}
+    for patch in state.patches:
+        if isinstance(patch, dict) and patch.get("branch"):
+            patches_by_branch.setdefault(str(patch["branch"]), []).append(patch)
+
+    ordered_branches: list[str] = []
+    for source in (patches_by_branch, tests_by_branch, ver_by_branch, prs_by_branch):
+        for branch_name in source:
+            if branch_name and branch_name not in ordered_branches:
+                ordered_branches.append(branch_name)
+
+    branch_outcomes: list[BranchExecutionDiagnostic] = []
+    for branch in ordered_branches:
+        b_patches = patches_by_branch.get(branch, [])
+        pkg_labels: list[str] = []
+        target_fids: set[str] = set()
+        for patch in b_patches:
+            plan = plans_by_id.get(str(patch.get("plan_id") or ""))
+            if plan:
+                target_fids.update(plan.finding_ids)
+                ver_txt = f"@{plan.target_version}" if plan.target_version else ""
+                label = redact_report_text(f"{plan.target_package or plan.root_cause_id}{ver_txt}")
+                if label not in pkg_labels:
+                    pkg_labels.append(label)
+
+        test_res = tests_by_branch.get(branch)
+        ver_res = ver_by_branch.get(branch)
+        pr_info = prs_by_branch.get(branch)
+
+        patch_status = "applied" if b_patches else ("failed" if execution.patch == StepState.FAILED else "not_run")
+
+        if test_res is None:
+            test_status = "not_run"
+        elif test_res.get("verification_available") is False:
+            test_status = "unverified"
+        elif test_res.get("passed") and test_res.get("build_clean", True):
+            test_status = f"passed (exit {test_res.get('exit_code', 0)})"
+        else:
+            test_status = f"failed (exit {test_res.get('exit_code', 1)})"
+
+        if ver_res is None:
+            rescan_status = "not_run"
+        elif ver_res.get("verified"):
+            rescan_status = "verified"
+        else:
+            rescan_status = "failed"
+
+        if pr_info is not None:
+            pr_status = f"opened (#{pr_info.pr_number})" if pr_info.pr_number else "opened"
+        elif branch in pr_failed_by_branch:
+            pr_status = "failed"
+        elif rescan_status != "not_run" or test_status != "not_run" or b_patches:
+            pr_status = "skipped"
+        else:
+            pr_status = "not_run"
+
+        unresolved_list: list[str] = []
+        new_list: list[str] = []
+        reasons: list[str] = []
+        if test_res and not (test_res.get("passed") and test_res.get("build_clean", True)):
+            t_detail = str(test_res.get("failure_summary") or test_res.get("output") or "").strip()
+            if t_detail:
+                reasons.append(redact_report_text(t_detail.splitlines()[0][:240]))
+            else:
+                reasons.append(f"Sandbox build/tests {test_status}.")
+
+        if ver_res and not ver_res.get("verified"):
+            details = str(ver_res.get("details") or "").strip()
+            if details:
+                reasons.append(redact_report_text(details))
+            raw_unresolved = ver_res.get("unresolved_finding_details")
+            if isinstance(raw_unresolved, list) and raw_unresolved:
+                unresolved_list = [redact_report_text(str(item)) for item in raw_unresolved[:10]]
+            elif isinstance(ver_res.get("remaining_finding_ids"), list) and target_fids:
+                rem = set(str(fid) for fid in ver_res["remaining_finding_ids"])
+                for fid in sorted(target_fids & rem)[:10]:
+                    f = finding_by_id.get(fid)
+                    if f:
+                        cves = ", ".join(f.cve[:3]) if f.cve else fid
+                        loc = f" in {f.location.file_path}" if f.location and f.location.file_path else ""
+                        unresolved_list.append(redact_report_text(f"{f.package}@{f.version} ({cves}, {fid}){loc}"))
+                    else:
+                        unresolved_list.append(fid)
+
+            raw_new = ver_res.get("new_finding_details")
+            if isinstance(raw_new, list) and raw_new:
+                new_list = [redact_report_text(str(item)) for item in raw_new[:10]]
+            elif isinstance(ver_res.get("new_finding_ids"), list):
+                new_list = [redact_report_text(str(fid)) for fid in ver_res["new_finding_ids"][:10]]
+
+        if branch in pr_failed_by_branch:
+            reasons.append(f"PR creation error: {pr_failed_by_branch[branch]}")
+
+        branch_outcomes.append(
+            BranchExecutionDiagnostic(
+                branch=redact_report_text(branch),
+                packages=tuple(pkg_labels),
+                patch_status=patch_status,
+                lockfile_updated=branch in lockfile_branches,
+                test_status=test_status,
+                rescan_status=rescan_status,
+                pr_status=pr_status,
+                failure_reason=" | ".join(dict.fromkeys(reasons)) if reasons else None,
+                unresolved_findings=tuple(unresolved_list),
+                new_findings=tuple(new_list),
+            )
+        )
+
+    steps: list[str] = []
+    if state.findings or state.plans:
+        steps.append(
+            f"Scanned repository with {redact_report_text(state.scanner or 'scanner')}: "
+            f"{len(state.deduped_findings or state.findings)} finding(s), {len(state.plans)} remediation plan(s)."
+        )
+    superseded_count = 0
+    for event in state.audit_events:
+        if not isinstance(event, dict):
+            continue
+        ev_type = str(event.get("event_type") or "")
+        raw_payload = event.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        if ev_type == "APPROVAL_SUPERSEDED":
+            superseded_count += 1
+            continue
+        if ev_type == "APPROVAL_PROCESSED":
+            if superseded_count:
+                steps.append(f"Superseded {superseded_count} prior approval request(s) due to plan fingerprint changes.")
+                superseded_count = 0
+            steps.append(
+                f"Evaluated approval gate: {payload.get('approved', 0)} approved, "
+                f"{payload.get('pending', 0)} pending, {payload.get('rejected', 0)} rejected."
+            )
+        elif ev_type == "PATCH_APPLIED":
+            steps.append(
+                redact_report_text(
+                    f"Patched {payload.get('file', 'manifest')} on branch {payload.get('branch', '')} "
+                    f"for {payload.get('plan_id', 'plan')} (target: {payload.get('target_version', 'N/A')})."
+                )
+            )
+        elif ev_type == "LOCKFILE_UPDATED":
+            steps.append(
+                redact_report_text(f"Updated {payload.get('file', 'lockfile')} on branch {payload.get('branch', '')}.")
+            )
+        elif ev_type == "BUILD_TEST_EXECUTED":
+            passed_txt = "passed" if payload.get("passed") else "failed"
+            suffix = " (after automated refactor)" if payload.get("refactored") else ""
+            steps.append(
+                redact_report_text(
+                    f"Sandbox build/tests {passed_txt} on branch {payload.get('branch', '')} "
+                    f"(exit code {payload.get('exit_code', 0)}){suffix}."
+                )
+            )
+        elif ev_type == "VERIFY_RETRY_TRIGGERED":
+            steps.append(
+                redact_report_text(
+                    f"Verify retry on {payload.get('plan_id', 'plan')}: "
+                    f"{payload.get('previous_version', '?')} -> {payload.get('next_version', '?')} "
+                    f"({payload.get('new_findings', 0)} new, {payload.get('unresolved_findings', 0)} unresolved)."
+                )
+            )
+        elif ev_type == "VERIFICATION_COMPLETED":
+            steps.append("Post-fix security rescan verified all targeted findings cleanly.")
+        elif ev_type == "VERIFICATION_FAILED":
+            steps.append(
+                redact_report_text(f"Post-fix verification failed: {payload.get('details', 'verification checks failed')}.")
+            )
+        elif ev_type == "PR_CREATED":
+            steps.append(
+                redact_report_text(
+                    f"Opened PR #{payload.get('pr_number', '?')} for branch {payload.get('branch', '')}."
+                )
+            )
+        elif ev_type == "PR_CREATION_FAILED":
+            steps.append(
+                redact_report_text(
+                    f"Failed to open PR for branch {payload.get('branch', '')}: {payload.get('error', 'unknown error')}."
+                )
+            )
+        elif ev_type == "RUN_FAILED":
+            steps.append(
+                redact_report_text(f"Run aborted due to runtime error: {payload.get('error', 'unknown error')}.")
+            )
+    if superseded_count:
+        steps.append(f"Superseded {superseded_count} prior approval request(s) due to plan fingerprint changes.")
+
+    if not steps and (branch_outcomes or state.blocking_reason or state.error):
+        for bo in branch_outcomes:
+            steps.append(
+                f"Branch {bo.branch}: patch={bo.patch_status}, test={bo.test_status}, "
+                f"rescan={bo.rescan_status}, pr={bo.pr_status}."
+            )
+
+    blocking_reasons: list[str] = []
+    if len(prs_data) < len(branch_outcomes) or not prs_data:
+        if state.error:
+            blocking_reasons.append(f"Execution error: {redact_report_text(state.error)}")
+        if state.mode == "report":
+            blocking_reasons.append("Assessment-only mode (--mode report) does not create branches or open pull requests.")
+        elif state.mode == "dry-run":
+            blocking_reasons.append("Dry-run mode (--mode dry-run) validates patches without opening remote pull requests.")
+        elif state.terminal_status == "pending_approval" or (state.pending_approval_plans and not state.approved_plans):
+            blocking_reasons.append(
+                f"Awaiting human approval for {len(state.pending_approval_plans)} remediation plan(s) (exit code 10)."
+            )
+        for bo in branch_outcomes:
+            if bo.pr_status.startswith("opened"):
+                continue
+            detail_parts = []
+            if bo.failure_reason:
+                detail_parts.append(bo.failure_reason)
+            if bo.unresolved_findings:
+                detail_parts.append("Still present: " + "; ".join(bo.unresolved_findings[:5]))
+            if bo.new_findings:
+                detail_parts.append("New findings: " + "; ".join(bo.new_findings[:5]))
+            summary = " | ".join(detail_parts) or f"Branch state did not complete verification (pr={bo.pr_status})."
+            blocking_reasons.append(f"{bo.branch}: {summary}")
+        if not blocking_reasons and state.blocking_reason:
+            blocking_reasons.append(redact_report_text(state.blocking_reason))
+
+    return ExecutionDiagnostics(
+        pr_blocking_reasons=tuple(dict.fromkeys(blocking_reasons)),
+        steps_performed=tuple(steps),
+        branch_outcomes=tuple(branch_outcomes),
+    )
+
+
 def build_run_report(
     state: VulnFlowState,
     *,
@@ -1829,6 +2088,7 @@ def build_run_report(
         summary_parts.append("Previous fix merged but finding persists.")
     summary_sentence = " ".join(summary_parts)
     prs_data = _build_pull_requests(state, execution)
+    diagnostics_data = _build_execution_diagnostics(state, execution, prs_data)
     patches_data = _build_applied_patches(state, execution)
     campaigns_data = _build_campaigns(state, prs_data, execution, fixes)
     approval_data = _build_approval_groups(state)
@@ -1902,6 +2162,7 @@ def build_run_report(
             unsupported_claims=tuple(dict.fromkeys(unsupported)),
         ),
         execution_evidence=execution,
+        execution_diagnostics=diagnostics_data,
         pull_requests=prs_data,
         applied_patches=patches_data,
         remediation_campaigns=campaigns_data,

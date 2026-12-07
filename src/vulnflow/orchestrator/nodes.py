@@ -37,6 +37,7 @@ from vulnflow.contracts.remediation_plan import (
 )
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.core.dedupe import DeduplicationEngine
+from vulnflow.core.redaction import redact_secrets
 from vulnflow.knowledge.graph.queries import find_blast_radius
 from vulnflow.mcp_servers.build_server import build_server
 from vulnflow.mcp_servers.git_server import git_server
@@ -1394,6 +1395,10 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                         )
 
             safe_result = {key: value for key, value in res.items() if key != "output"}
+            if not is_passed and res.get("output"):
+                raw_lines = [ln.strip() for ln in str(res["output"]).splitlines() if ln.strip()]
+                if raw_lines:
+                    safe_result["failure_summary"] = redact_secrets(" | ".join(raw_lines[-3:]))[:300]
             tested_branches[branch] = safe_result
             test_results.append(safe_result)
 
@@ -1635,6 +1640,15 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
         results: list[dict[str, Any]] = []
         baseline_scans: dict[str, dict[str, Any]] = {}
         baseline_finding_types = sorted({finding.type.value for finding in state.findings})
+        finding_by_id = {finding.id: finding for finding in state.findings}
+
+        def _format_finding_brief(
+            pkg: str, version: str, raw_cves: Any, fid: str, file_path: str = ""
+        ) -> str:
+            cve_list = raw_cves if isinstance(raw_cves, list) else ([raw_cves] if raw_cves else [])
+            cves = ", ".join(str(c) for c in cve_list[:3] if c) or fid
+            loc = f" in {file_path}" if file_path else ""
+            return redact_secrets(f"{pkg}@{version} ({cves}, {fid}){loc}")
         for branch, plan_ids in branch_to_plan_ids.items():
             base_revisions = branch_to_base_revisions[branch]
             base_revision = next(iter(base_revisions)) if len(base_revisions) == 1 else None
@@ -1677,6 +1691,41 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                 findings_out=branch_scan_findings,
             )
             result_dict: dict[str, Any] = {"branch": branch, **ver_res.to_dict()}
+            remaining_set = set(ver_res.remaining_finding_ids or [])
+            unresolved_ids = sorted(finding_ids & remaining_set)
+            if unresolved_ids:
+                result_dict["unresolved_finding_details"] = [
+                    _format_finding_brief(
+                        finding_by_id[fid].package,
+                        finding_by_id[fid].version,
+                        finding_by_id[fid].cve,
+                        fid,
+                        finding_by_id[fid].location.file_path if finding_by_id[fid].location else "",
+                    )
+                    if fid in finding_by_id
+                    else fid
+                    for fid in unresolved_ids[:10]
+                ]
+            if ver_res.new_finding_ids:
+                scan_by_id = {
+                    str(item.get("id")): item
+                    for item in branch_scan_findings
+                    if isinstance(item, dict) and item.get("id")
+                }
+                result_dict["new_finding_details"] = [
+                    _format_finding_brief(
+                        str(scan_by_id[fid].get("package") or "unknown"),
+                        str(scan_by_id[fid].get("version") or "?"),
+                        scan_by_id[fid].get("cve"),
+                        fid,
+                        str((scan_by_id[fid].get("location") or {}).get("file_path") or "")
+                        if isinstance(scan_by_id[fid].get("location"), dict)
+                        else "",
+                    )
+                    if fid in scan_by_id
+                    else fid
+                    for fid in ver_res.new_finding_ids[:10]
+                ]
             if (
                 not ver_res.verified
                 and ver_res.scan_complete
@@ -1687,8 +1736,6 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                 and state.retry_count < state.max_retries
                 and (ver_res.new_finding_ids or (ver_res.remaining_finding_ids is not None and bool(finding_ids & set(ver_res.remaining_finding_ids))))
             ):
-                remaining_set = set(ver_res.remaining_finding_ids or [])
-                unresolved_ids = sorted(finding_ids & remaining_set)
                 plans_by_id = {p.id: p for p in state.plans}
                 retried_any = False
                 for plan in branch_plans:

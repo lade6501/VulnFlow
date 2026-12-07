@@ -368,7 +368,17 @@ def _patch_section(report: RunReport) -> str:
 
 def _prs_section(report: RunReport) -> str:
     if not report.pull_requests:
-        return ""
+        reasons = report.execution_diagnostics.pr_blocking_reasons
+        if not reasons:
+            return ""
+        items = "".join(f"<li>{_escape(reason)}</li>" for reason in reasons)
+        body = (
+            '<div class="decision-card">'
+            '<div class="decision-card-head"><h4>No pull requests opened</h4>'
+            f'{_badge("blocked", "review")}</div>'
+            f'<ul class="ai-insights-list">{items}</ul></div>'
+        )
+        return _section("pull-requests", "Created Pull Requests", "branch", body)
     rows = "".join(
         f"<tr><td>#{pr.pr_number or 'N/A'}</td><td>{_external_link(pr.pr_url, pr.title or 'Remediation PR')}</td>"
         f"<td><code>{_escape(pr.branch)}</code></td><td>{_escape(', '.join(pr.affected_packages))}</td>"
@@ -379,6 +389,66 @@ def _prs_section(report: RunReport) -> str:
         "pull-requests", "Created Pull Requests", "branch",
         _table("Pull requests", ("PR #", "Title", "Branch", "Packages", "Status"), rows, "None recorded."),
     )
+
+
+def _diagnostics_section(report: RunReport) -> str:
+    diag = report.execution_diagnostics
+    if not diag.pr_blocking_reasons and not diag.branch_outcomes and not diag.steps_performed:
+        return ""
+    parts: list[str] = []
+    if diag.pr_blocking_reasons:
+        reasons_html = "".join(f"<li>{_escape(reason)}</li>" for reason in diag.pr_blocking_reasons)
+        parts.append(
+            '<div class="decision-card">'
+            '<div class="decision-card-head"><h4>Why Pull Requests Were Not Created / Blocked</h4>'
+            f'{_badge("PR Blocker", "secret")}</div>'
+            f'<ul class="ai-insights-list">{reasons_html}</ul></div>'
+        )
+    if diag.branch_outcomes:
+        rows = "".join(
+            "<tr>"
+            f"<td><code>{_escape(bo.branch)}</code></td>"
+            f"<td>{_escape(', '.join(bo.packages) or 'N/A')}</td>"
+            f"<td>{_status_label(bo.patch_status)}</td>"
+            f"<td>{_escape(bo.test_status)}</td>"
+            f"<td>{_status_label(bo.rescan_status)}</td>"
+            f"<td>{_escape(bo.pr_status)}</td>"
+            f'<td class="evidence-text">{_escape(bo.failure_reason or "None")}</td>'
+            "</tr>"
+            for bo in diag.branch_outcomes
+        )
+        parts.append(
+            _table(
+                "Per-branch remediation outcomes",
+                ("Branch", "Packages", "Patch", "Tests", "Rescan", "PR", "Failure Reason"),
+                rows,
+                "No branch remediation executed.",
+            )
+        )
+        for bo in diag.branch_outcomes:
+            if bo.unresolved_findings or bo.new_findings:
+                finding_items = "".join(
+                    f"<li><strong>Unresolved:</strong> {_escape(item)}</li>"
+                    for item in bo.unresolved_findings
+                ) + "".join(
+                    f"<li><strong>New finding:</strong> {_escape(item)}</li>"
+                    for item in bo.new_findings
+                )
+                parts.append(
+                    _accordion(
+                        f"Blocking findings on {bo.branch} ({len(bo.unresolved_findings)} unresolved, {len(bo.new_findings)} new)",
+                        f'<ul class="ai-insights-list">{finding_items}</ul>',
+                    )
+                )
+    if diag.steps_performed:
+        step_items = "".join(f"<li>{_escape(step)}</li>" for step in diag.steps_performed)
+        parts.append(
+            _accordion(
+                f"Steps performed ({len(diag.steps_performed)} steps)",
+                f'<ol class="ai-insights-list">{step_items}</ol>',
+            )
+        )
+    return _section("diagnostics", "Execution Steps & Failure Diagnostics", "warning", "".join(parts))
 
 
 def _approval_section(report: RunReport) -> str:
@@ -536,6 +606,12 @@ def generate_executive_html_report(report: RunReport | VulnFlowState) -> str:
         links.insert(2, ("approvals", "Approvals"))
     if snapshot.strategic_decisions or snapshot.root_causes:
         links.append(("decisions", "AI Investigations"))
+    if (
+        snapshot.execution_diagnostics.pr_blocking_reasons
+        or snapshot.execution_diagnostics.branch_outcomes
+        or snapshot.execution_diagnostics.steps_performed
+    ):
+        links.append(("diagnostics", "Diagnostics"))
     if snapshot.secrets_exposure:
         links.append(("credential-exposure", "Credentials"))
     return _render_page(
@@ -552,6 +628,7 @@ def generate_executive_html_report(report: RunReport | VulnFlowState) -> str:
         + _actions_section(snapshot)
         + _approval_section(snapshot)
         + _section("verification", "Remediation verification", "shield", _verification(snapshot))
+        + _diagnostics_section(snapshot)
         + _decisions_section(snapshot)
         + _section("severity", "Vulnerability severity before remediation", "chart", _severity_svg(snapshot))
         + _prs_section(snapshot)
@@ -588,11 +665,12 @@ def generate_technical_html_report(report: RunReport | VulnFlowState) -> str:
         _header(
             snapshot, title, "Technical report",
             [("components", "Components"), ("verification", "Verification"),
-             ("policy", "Policy"), ("appendix", "Audit and limitations")],
+             ("diagnostics", "Diagnostics"), ("policy", "Policy"), ("appendix", "Audit and limitations")],
             ("report.html", "Open Executive Report"),
         )
         + _section("summary", "Remediation metrics", "chart", _metrics(snapshot))
         + _section("verification", "Verification and execution", "shield", _verification(snapshot))
+        + _diagnostics_section(snapshot)
         + _section(
             "components", f"Root-cause and dependency analysis ({len(snapshot.root_causes)} components)", "branch",
             '<p class="muted">Expand a component to inspect its advisories, proposed changes, and verification evidence.</p>'

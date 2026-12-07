@@ -21,7 +21,10 @@ from vulnflow.contracts.remediation_plan import (
 from vulnflow.contracts.report import EvidenceAvailability, RunReport, StepState
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.reporting.builder import build_run_report, version_satisfies
-from vulnflow.reporting.html_report import generate_html_report
+from vulnflow.reporting.html_report import (
+    generate_html_report,
+    generate_technical_html_report,
+)
 from vulnflow.reporting.json_report import generate_json_report
 from vulnflow.reporting.markdown import generate_markdown_report
 
@@ -166,10 +169,10 @@ def test_renderer_golden_hashes() -> None:
     html_hash = hashlib.sha256(generate_html_report(report).encode()).hexdigest()
     assert (
         markdown_hash
-        == "2b1e83aba2a96411b5eb517a303cf577b1b57d0cbd643965ff85170f034e8d31"
+        == "d75dc4a2777e48e3a090272f4e6e11defdfb3959769c37a60ecc9298c97ed443"
     )
     assert (
-        html_hash == "3edd7d9ae2399eaa0d1fcdcfe84cfe3854fe47fdc1216c3afe4de87ad7788010"
+        html_hash == "75beeeaa6828a960031a7d0ca9b1324afd594d3fb5015280d60a9c47a6c0f410"
     )
 
 
@@ -846,3 +849,79 @@ def test_markdown_diff_blocks_and_code_spans_render_cleanly() -> None:
     assert "- `requirements.txt` — `executed`; +2 / -2 lines." in md
     assert md.count("- `requirements.txt` — `executed`") == 1
     assert "[report.html](report.html)" in md
+
+
+def test_execution_diagnostics_show_steps_and_pr_blockers() -> None:
+    """Reports surface step-by-step execution trace, failing findings, and why PRs were blocked."""
+    state = report_state()
+    cookie_finding = Finding(
+        id="FND-COOKIE",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo="/repo",
+        package="npm:cookie",
+        version="0.3.1",
+        cve=["CVE-2024-47764"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="package-lock.json"),
+    )
+    state.findings.append(cookie_finding)
+    state.deduped_findings.append(cookie_finding)
+    state.plans[0].finding_ids = [state.findings[0].id, "FND-COOKIE"]
+    state.approved_plans = [state.plans[0]]
+    state.pull_requests = []
+    state.patches = [
+        {
+            "plan_id": state.plans[0].id,
+            "branch": "vulnflow/fix-npm-express",
+            "file": "package.json",
+            "diff": '--- package.json\n+++ package.json\n- "express": "4.16.0"\n+ "express": "5.3.0"',
+            "result": {"status": "applied"},
+        }
+    ]
+    state.test_results = [
+        {"branch": "vulnflow/fix-npm-express", "passed": True, "build_clean": True, "exit_code": 0}
+    ]
+    state.verification_results = [
+        {
+            "branch": "vulnflow/fix-npm-express",
+            "verified": False,
+            "details": "1 approved finding(s) still present",
+            "remaining_finding_ids": ["FND-COOKIE"],
+            "new_finding_ids": ["FND-NEW-1"],
+            "new_finding_details": ["npm:body-parser@1.20.0 (CVE-2024-45590, FND-NEW-1) in package-lock.json"],
+        }
+    ]
+    state.audit_events = [
+        {"event_type": "APPROVAL_PROCESSED", "payload": {"approved": 1, "pending": 0, "rejected": 0}},
+        {"event_type": "PATCH_APPLIED", "payload": {"branch": "vulnflow/fix-npm-express", "file": "package.json", "plan_id": state.plans[0].id, "target_version": "5.3.0"}},
+        {"event_type": "LOCKFILE_UPDATED", "payload": {"branch": "vulnflow/fix-npm-express", "file": "package-lock.json"}},
+        {"event_type": "BUILD_TEST_EXECUTED", "payload": {"branch": "vulnflow/fix-npm-express", "passed": True, "exit_code": 0}},
+        {"event_type": "VERIFICATION_FAILED", "payload": {"details": "1 approved finding(s) still present"}},
+    ]
+    state.terminal_status = "failed_verification"
+    state.exit_code = 30
+    state.blocking_reason = "Verification failed: 1 approved finding(s) still present"
+
+    report = build_run_report(state, generated_at=FIXED_TIME)
+    md = generate_markdown_report(report)
+    exec_html = generate_html_report(report)
+    tech_html = generate_technical_html_report(report)
+
+    diag = report.execution_diagnostics
+    assert len(diag.branch_outcomes) == 1
+    assert diag.branch_outcomes[0].lockfile_updated is True
+    assert diag.branch_outcomes[0].pr_status == "skipped"
+    assert any("npm:cookie@0.3.1" in item for item in diag.branch_outcomes[0].unresolved_findings)
+    assert any("CVE-2024-45590" in item for item in diag.branch_outcomes[0].new_findings)
+    assert any("vulnflow/fix-npm-express" in reason for reason in diag.pr_blocking_reasons)
+    assert any("Sandbox build/tests passed" in step for step in diag.steps_performed)
+
+    for output in (md, exec_html, tech_html):
+        normalized = output.replace("\u200b", "")
+        assert "Execution Steps &amp; Failure Diagnostics" in normalized or "## Execution Steps & Failure Diagnostics" in normalized
+        assert "npm:cookie@0.3.1" in normalized
+        assert "CVE-2024-45590" in normalized
+    assert "No pull requests were opened in this execution." in md
+    assert "Why PR(s) were not opened:" in md
+

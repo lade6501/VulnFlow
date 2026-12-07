@@ -232,6 +232,10 @@ def generate_markdown_report(
                     lines.append(f"- ⚠️ **{pkg}** — previous fix merged but finding persists")
         else:
             lines.append("- No pull requests were opened in this execution.")
+    if snapshot.execution_diagnostics.pr_blocking_reasons:
+        lines.extend(["", "**Why PR(s) were not opened:**"])
+        for reason in snapshot.execution_diagnostics.pr_blocking_reasons:
+            lines.append(f"- {escape_markdown(reason)}")
     lines.append("")
 
     lines.extend(
@@ -333,6 +337,46 @@ def generate_markdown_report(
             "- No residual risk was recorded; consult validation notes for evidence limitations."
         )
     lines.append("")
+
+    diag = snapshot.execution_diagnostics
+    if diag.pr_blocking_reasons or diag.branch_outcomes or diag.steps_performed:
+        lines.extend(["## Execution Steps & Failure Diagnostics", ""])
+        if diag.pr_blocking_reasons:
+            lines.extend(["### Why Pull Requests Were Not Created / Blocked", ""])
+            for reason in diag.pr_blocking_reasons:
+                lines.append(f"- {escape_markdown(reason)}")
+            lines.append("")
+        if diag.branch_outcomes:
+            lines.extend(
+                [
+                    "### Per-Branch Execution Outcomes",
+                    "",
+                    "| Branch | Packages | Patch | Tests | Rescan | PR | Failure Reason |",
+                    "| --- | --- | --- | --- | --- | --- | --- |",
+                ]
+            )
+            for bo in diag.branch_outcomes:
+                pkgs = escape_code_span(", ".join(bo.packages)) if bo.packages else "N/A"
+                reason_txt = escape_markdown(bo.failure_reason or "None")
+                lines.append(
+                    f"| `{escape_code_span(bo.branch)}` | `{pkgs}` | `{bo.patch_status}` | "
+                    f"`{bo.test_status}` | `{bo.rescan_status}` | `{bo.pr_status}` | {reason_txt} |"
+                )
+            lines.append("")
+            for bo in diag.branch_outcomes:
+                if bo.unresolved_findings or bo.new_findings:
+                    lines.append(f"#### Blocking Findings on `{escape_code_span(bo.branch)}`")
+                    lines.append("")
+                    for item in bo.unresolved_findings:
+                        lines.append(f"- Unresolved target: `{escape_code_span(item)}`")
+                    for item in bo.new_findings:
+                        lines.append(f"- New finding introduced: `{escape_code_span(item)}`")
+                    lines.append("")
+        if diag.steps_performed:
+            lines.extend(["### Steps Performed", ""])
+            for idx, step in enumerate(diag.steps_performed, start=1):
+                lines.append(f"{idx}. {escape_markdown(step)}")
+            lines.append("")
 
     lines.extend(
         [
