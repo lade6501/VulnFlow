@@ -3,7 +3,7 @@ ui/src/pages/Runs.tsx
 Remediation activity with server-side pagination, status/repository filters, and TanStack Query report caching.
 */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   fetchRunReport,
@@ -77,6 +77,7 @@ export function Runs({
   onRefresh,
 }: RunsProps) {
   const [draftQuery, setDraftQuery] = useState(searchQuery);
+  const debounceTimerRef = useRef<number | undefined>(undefined);
   const [selectedReportTarget, setSelectedReportTarget] = useState<{
     runId: string;
     terminal: boolean;
@@ -91,18 +92,7 @@ export function Runs({
     staleTime: selectedReportTarget?.terminal ? Infinity : 10_000,
   });
 
-  useEffect(() => {
-    setDraftQuery(searchQuery);
-  }, [searchQuery]);
-
-  useEffect(() => {
-    const trimmed = draftQuery.trim();
-    if (trimmed === searchQuery) return undefined;
-    const timer = window.setTimeout(() => {
-      onSearchQueryChange(trimmed);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [draftQuery, onSearchQueryChange, searchQuery]);
+  useEffect(() => () => window.clearTimeout(debounceTimerRef.current), []);
 
   const runs = data ?? [];
   const totalCount = pagination?.total ?? runs.length;
@@ -157,7 +147,14 @@ export function Runs({
               <span className="sr-only">Search by repository, branch, or run ID</span>
               <input
                 value={draftQuery}
-                onChange={(event) => setDraftQuery(event.target.value)}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setDraftQuery(next);
+                  window.clearTimeout(debounceTimerRef.current);
+                  debounceTimerRef.current = window.setTimeout(() => {
+                    onSearchQueryChange(next.trim());
+                  }, 300);
+                }}
                 type="search"
                 placeholder="Search repository or run ID"
                 className="field-control"

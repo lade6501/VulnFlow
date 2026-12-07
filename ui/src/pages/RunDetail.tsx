@@ -4,7 +4,7 @@ On-demand run inspection page using TanStack Query to lazily load overview, find
 plans, execution logs, verification, audit history, and complete reports per tab.
 */
 
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   fetchRunAudit,
@@ -77,16 +77,6 @@ export function RunDetail({ runId, onBack }: RunDetailProps) {
   const [logsPage, setLogsPage] = useState(1);
   const [verPage, setVerPage] = useState(1);
   const [auditPage, setAuditPage] = useState(1);
-
-  useEffect(() => {
-    setActiveTab('overview');
-    setFindingsPage(1);
-    setSeverityFilter('all');
-    setPlansPage(1);
-    setLogsPage(1);
-    setVerPage(1);
-    setAuditPage(1);
-  }, [runId]);
 
   const overviewQuery = useQuery({
     queryKey: queryKeys.runs.overview(runId),

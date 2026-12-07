@@ -165,7 +165,7 @@ export function App() {
 
   const renderActiveView = () => {
     if (activeTab === 'runs' && selectedRunId) {
-      return <RunDetail runId={selectedRunId} onBack={handleBackToRuns} />;
+      return <RunDetail key={selectedRunId} runId={selectedRunId} onBack={handleBackToRuns} />;
     }
     switch (activeTab) {
       case 'approval':
@@ -249,7 +249,7 @@ export function App() {
                   aria-current={activeTab === id ? 'page' : undefined}
                   onClick={() => setMenuOpen(false)}
                 >
-                  <Icon className="size-[17px]" />
+                  <Icon className="size-4.25" />
                   <span>{label}</span>
                   {id === 'approval' && pendingApprovalsCount > 0 && (
                     <span className="nav-count" title={approvalStatusUnavailable ? 'Last known approval count' : undefined}>{pendingApprovalsCount}</span>
