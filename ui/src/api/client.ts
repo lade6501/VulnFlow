@@ -27,6 +27,7 @@ export interface RunSummary {
   blocking_reason?: string | null;
   reconcile_outcome?: string | null;
   has_report?: boolean;
+  trace_url?: string | null;
   created_at?: number;
   updated_at?: number;
 }

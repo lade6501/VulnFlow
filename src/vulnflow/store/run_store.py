@@ -169,6 +169,19 @@ def slice_run_section(
     run_id = summary["run_id"]
 
     if section == "overview":
+        from vulnflow.observability.langsmith_tracer import langsmith_tracer
+
+        stored_trace_url = next(
+            (
+                ev.get("payload", {}).get("trace_url")
+                for ev in reversed(evidence.get("audit_events") or [])
+                if isinstance(ev, dict)
+                and ev.get("event_type") == "LANGSMITH_TRACE_LINKED"
+                and isinstance(ev.get("payload"), dict)
+                and ev["payload"].get("trace_url")
+            ),
+            None,
+        )
         return {
             **summary,
             "scanner": evidence.get("scanner", "trivy"),
@@ -176,6 +189,7 @@ def slice_run_section(
             "error": evidence.get("error"),
             "exception_ticket": evidence.get("exception_ticket"),
             "reconcile_outcomes": run_data.get("reconcile_outcomes") or evidence.get("reconcile_outcomes") or {},
+            "trace_url": stored_trace_url or langsmith_tracer.get_run_url(run_id),
         }
 
     if section == "findings":

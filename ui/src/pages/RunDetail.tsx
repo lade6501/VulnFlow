@@ -177,11 +177,23 @@ export function RunDetail({ runId, onBack }: RunDetailProps) {
         title={overview?.repo_path || runId}
         description={`Run ${runId} · Status: ${overview?.terminal_status || 'loading'} · Mode: ${overview?.mode || '—'}${overview?.branch ? ` · Branch: ${overview.branch}` : ''}`}
         action={
-          <RefreshButton
-            refreshing={isRefreshing}
-            onRefresh={() => void handleRefreshAll()}
-            label="Refresh"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {overview?.trace_url && (
+              <a
+                href={overview.trace_url}
+                target="_blank"
+                rel="noreferrer"
+                className="dashboard-button text-xs min-h-[34px] py-1 px-3 inline-flex items-center gap-1.5 text-sky-700 hover:text-sky-900"
+              >
+                LangSmith Trace <IconExternalLink className="size-3.5" />
+              </a>
+            )}
+            <RefreshButton
+              refreshing={isRefreshing}
+              onRefresh={() => void handleRefreshAll()}
+              label="Refresh"
+            />
+          </div>
         }
       />
 
@@ -235,6 +247,21 @@ export function RunDetail({ runId, onBack }: RunDetailProps) {
                 <p><strong>Ecosystem / Scanner:</strong> {overview.ecosystem || 'unknown'} / {overview.scanner || 'trivy'}</p>
                 <p><strong>Execution mode:</strong> {overview.mode || 'pr'}</p>
                 <p><strong>Current node:</strong> {overview.current_node || 'completed'}</p>
+                <p>
+                  <strong>LangSmith trace:</strong>{' '}
+                  {overview.trace_url ? (
+                    <a
+                      href={overview.trace_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="run-link inline-flex items-center gap-1 font-semibold"
+                    >
+                      Open trace in LangSmith <IconExternalLink className="size-3" />
+                    </a>
+                  ) : (
+                    <span className="text-slate-400">Trace backend not configured</span>
+                  )}
+                </p>
                 {overview.blocking_reason && (
                   <p><strong>Blocking reason:</strong> {overview.blocking_reason}</p>
                 )}
