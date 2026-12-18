@@ -20,7 +20,7 @@ from vulnflow.adapters.input.osv import OSVAdapter
 from vulnflow.adapters.input.sarif import SARIFAdapter
 from vulnflow.adapters.input.trivy import TrivyAdapter
 from vulnflow.agents.fixer import default_fixer_agent
-from vulnflow.agents.planner import default_planner_agent
+from vulnflow.agents.planner import default_planner_agent, scan_repo_package_usage
 from vulnflow.agents.rootcause import default_rootcause_agent
 from vulnflow.agents.secrets import default_secrets_agent
 from vulnflow.agents.verifier import default_verifier_agent
@@ -453,6 +453,16 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
             }
             if recent_runs is None:
                 recent_runs = _load_recent_runs_for_planning()
+            repo_usage = (
+                scan_repo_package_usage(
+                    state.repo_path,
+                    plan.target_package or clean_rc,
+                    pkg_eco,
+                )
+                if default_planner_agent.enable_llm
+                and getattr(plan, "risk_tier", None) == RiskTier.REVIEW
+                else {}
+            )
             plan_contexts[plan.id] = {
                 "run_id": state.run_id,
                 "current_version": findings_objs[0].version
@@ -465,6 +475,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                 "campaign_id": plan.campaign_id,
                 "advisories": advisories,
                 "previous_outcomes": _previous_plan_outcomes(plan, runs=recent_runs),
+                "repo_usage": repo_usage,
             }
             plans.append(plan)
             state.append_audit(
