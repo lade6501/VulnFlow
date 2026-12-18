@@ -10,6 +10,7 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from api.routes.approvals import get_approval_queue
@@ -23,6 +24,7 @@ from vulnflow.contracts.remediation_plan import (
 )
 from vulnflow.contracts.state import VulnFlowState
 from vulnflow.orchestrator.nodes import fix_node as orchestrator_fix_node
+from vulnflow.orchestrator.nodes import pr_node as orchestrator_pr_node
 from vulnflow.orchestrator.nodes import verify_node as orchestrator_verify_node
 from vulnflow.reporting.builder import build_run_report
 from vulnflow.reporting.markdown import generate_markdown_report
@@ -541,3 +543,111 @@ def test_approval_queue_annotates_coupled_peer_plan_ids(tmp_path: Path) -> None:
     assert by_id["PLAN-LOD"].coupled_plan_ids == []
     assert by_id["PLAN-LOD"].shared_dependencies == []
     assert by_id["PLAN-LOD"].coupled_reason is None
+
+
+def test_pr_node_does_not_reuse_single_branch_remote_sha_for_coalesced_campaign_branch(
+    tmp_path: Path,
+) -> None:
+    """
+    Reproduces stale-info push failure when PLAN-EXP reconciled against vulnflow/fix-npm-express
+    (outcome='updated', expected_remote_sha='old-express-sha') and PLAN-BP reconciled against
+    vulnflow/fix-npm-body-parser (outcome='created'), then fix_node coalesced both onto
+    vulnflow/campaign-0140da11. pr_node must inspect vulnflow/campaign-0140da11 instead of
+    passing old-express-sha to force-with-lease.
+    """
+    campaign_branch = "vulnflow/campaign-0140da11"
+    p_exp = RemediationPlan(
+        id="PLAN-EXP",
+        root_cause_id="PKG-npm:express",
+        finding_ids=["FND-1"],
+        action=RemediationAction.BUMP,
+        target_package="npm:express",
+        target_version="5.3.0",
+        risk_tier=RiskTier.REVIEW,
+        policy_result=PolicyResult(status="approved"),
+        branch_name=campaign_branch,
+    )
+    p_bp = RemediationPlan(
+        id="PLAN-BP",
+        root_cause_id="PKG-npm:body-parser",
+        finding_ids=["FND-2"],
+        action=RemediationAction.BUMP,
+        target_package="npm:body-parser",
+        target_version="2.4.0",
+        risk_tier=RiskTier.REVIEW,
+        policy_result=PolicyResult(status="approved"),
+        branch_name=campaign_branch,
+    )
+    state = VulnFlowState(
+        run_id="run-stale-sha-fix",
+        repo_path=str(tmp_path),
+        mode="pr",
+        ecosystem="npm",
+        plans=[p_exp, p_bp],
+        approved_plans=[p_exp, p_bp],
+        reconciliations=[
+            {
+                "plan_id": "PLAN-EXP",
+                "branch": "vulnflow/fix-npm-express",
+                "outcome": "updated",
+                "expected_remote_sha": "old-express-sha-should-not-leak",
+                "bot_authored_only": True,
+            },
+            {
+                "plan_id": "PLAN-BP",
+                "branch": "vulnflow/fix-npm-body-parser",
+                "outcome": "created",
+                "bot_authored_only": True,
+            },
+        ],
+        patches=[
+            {"plan_id": "PLAN-EXP", "branch": campaign_branch, "is_campaign": True},
+            {"plan_id": "PLAN-BP", "branch": campaign_branch, "is_campaign": True},
+        ],
+        test_results=[{"branch": campaign_branch, "passed": True, "revision": "rev-camp"}],
+        verification_results=[
+            {
+                "branch": campaign_branch,
+                "verified": True,
+                "rescan_clean": True,
+                "revision": "rev-camp",
+            }
+        ],
+    )
+
+    pr_calls: list[dict[str, Any]] = []
+
+    def _fake_pr_create(**kwargs: Any) -> dict[str, Any]:
+        pr_calls.append(kwargs)
+        return {
+            "status": "opened",
+            "pr_number": 42,
+            "pr_url": "https://github.com/org/repo/pull/42",
+            "branch": kwargs["branch"],
+        }
+
+    with (
+        patch(
+            "vulnflow.orchestrator.nodes.registry_check",
+            return_value={"confirmed": True, "version": "5.3.0"},
+        ),
+        patch(
+            "vulnflow.orchestrator.nodes.git_server.git_inspect_remote",
+            return_value={
+                "status": "ok",
+                "branch": None,
+                "pull_requests": [],
+                "bot_authored_only": True,
+            },
+        ) as inspect_mock,
+        patch("vulnflow.orchestrator.nodes.git_server.pr_create", side_effect=_fake_pr_create),
+    ):
+        out = orchestrator_pr_node(state)
+
+    inspect_mock.assert_called_once_with(branch=campaign_branch, repo_dir=str(tmp_path))
+    assert len(pr_calls) == 1
+    assert pr_calls[0]["branch"] == campaign_branch
+    assert pr_calls[0].get("expected_remote_sha") is None
+    assert pr_calls[0].get("update_existing") is not True
+    assert out.terminal_status == "completed"
+    assert out.exit_code == 0

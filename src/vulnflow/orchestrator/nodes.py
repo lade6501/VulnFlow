@@ -1737,17 +1737,67 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                 else:
                     title = f"fix(deps): bump {plan.target_package or 'dependency'} to {plan.target_version or 'secure'} [VulnFlow]"
 
-            branch_recs = [
+            same_branch_recs = [
                 rec
                 for rec in state.reconciliations
                 if rec.get("plan_id") in branch_plan_ids
+                and (not rec.get("branch") or rec.get("branch") == branch)
             ]
-            update_existing = any(rec.get("outcome") == "updated" for rec in branch_recs)
-            expected_remote_sha = next(
-                (rec.get("expected_remote_sha") for rec in branch_recs if rec.get("expected_remote_sha")),
-                None,
-            )
-            bot_authored_only = all(rec.get("bot_authored_only", True) for rec in branch_recs)
+            other_branch_recs = [
+                rec
+                for rec in state.reconciliations
+                if rec.get("plan_id") in branch_plan_ids
+                and rec.get("branch")
+                and rec.get("branch") != branch
+            ]
+            if same_branch_recs:
+                update_existing = any(
+                    rec.get("outcome") == "updated" for rec in same_branch_recs
+                )
+                expected_remote_sha = next(
+                    (
+                        rec.get("expected_remote_sha")
+                        for rec in same_branch_recs
+                        if rec.get("expected_remote_sha")
+                    ),
+                    None,
+                )
+                bot_authored_only = all(
+                    rec.get("bot_authored_only", True) for rec in same_branch_recs
+                )
+            elif other_branch_recs:
+                # Coalesced plans reconciled under per-plan branches (e.g. vulnflow/fix-npm-express)
+                # must inspect the actual campaign target branch rather than reusing another branch's SHA.
+                inspect = git_server.git_inspect_remote(
+                    branch=branch,
+                    repo_dir=state.repo_path,
+                )
+                if inspect.get("status") == "ok":
+                    remote_branch = inspect.get("branch")
+                    remote_open_prs = [
+                        pr
+                        for pr in (inspect.get("pull_requests") or [])
+                        if str(pr.get("state") or "").lower() == "open"
+                    ]
+                    update_existing = bool(remote_open_prs)
+                    expected_remote_sha = (
+                        (remote_branch or {}).get("sha")
+                        if isinstance(remote_branch, dict)
+                        else None
+                    ) or (
+                        remote_open_prs[0].get("head_sha")
+                        if remote_open_prs
+                        else None
+                    )
+                    bot_authored_only = bool(inspect.get("bot_authored_only", True))
+                else:
+                    update_existing = False
+                    expected_remote_sha = None
+                    bot_authored_only = True
+            else:
+                update_existing = False
+                expected_remote_sha = None
+                bot_authored_only = True
 
             if update_existing or expected_remote_sha:
                 pr_res = git_server.pr_create(
