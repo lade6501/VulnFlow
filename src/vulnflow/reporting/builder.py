@@ -626,6 +626,44 @@ def _root_causes(
                 }
             )
         )
+        enrichment: dict[str, Any] | None = (
+            plan.llm_enrichment
+            if plan and isinstance(getattr(plan, "llm_enrichment", None), dict) and plan.llm_enrichment
+            else None
+        )
+        raw_repo_usage = enrichment.get("repo_usage") if enrichment else None
+        repo_usage: dict[str, Any] = (
+            raw_repo_usage if isinstance(raw_repo_usage, dict) else {}
+        )
+        usage_files = [
+            redact_report_text(str(item))
+            for item in (repo_usage.get("files_with_usage") or [])
+            if item
+        ]
+        usage_symbols = [
+            redact_report_text(str(item))
+            for item in (repo_usage.get("observed_symbols") or [])
+            if item
+        ]
+        if usage_files:
+            sym_note = f" (symbols: {', '.join(usage_symbols[:4])})" if usage_symbols else ""
+            repo_impact_text = (
+                f"Detected package references in {', '.join(usage_files[:4])}{sym_note}."
+            )
+            repo_impact_avail = EvidenceAvailability.AVAILABLE
+            repo_impact_uncertainty = None
+        elif locations:
+            repo_impact_text = (
+                f"Scanner evidence locates dependency usage in {', '.join(locations)}. "
+                "Runtime reachability was not evaluated."
+            )
+            repo_impact_avail = EvidenceAvailability.AVAILABLE
+            repo_impact_uncertainty = "Scanner locations do not prove runtime reachability."
+        else:
+            repo_impact_text = "Repository usage and runtime reachability were not evaluated."
+            repo_impact_avail = EvidenceAvailability.NOT_EVALUATED
+            repo_impact_uncertainty = "Scanner locations do not prove runtime reachability."
+
         insights = [
             SecurityInsight(
                 category="vulnerability_intelligence",
@@ -644,20 +682,11 @@ def _root_causes(
             ),
             SecurityInsight(
                 category="repository_impact",
-                text=(
-                    f"Scanner evidence locates dependency usage in {', '.join(locations)}. "
-                    "Runtime reachability was not evaluated."
-                    if locations
-                    else "Repository usage and runtime reachability were not evaluated."
-                ),
+                text=repo_impact_text,
                 generated_by=GeneratedBy.RULES,
                 source_references=finding_ids,
-                evidence_availability=(
-                    EvidenceAvailability.AVAILABLE
-                    if locations
-                    else EvidenceAvailability.NOT_EVALUATED
-                ),
-                uncertainty="Scanner locations do not prove runtime reachability.",
+                evidence_availability=repo_impact_avail,
+                uncertainty=repo_impact_uncertainty,
             ),
         ]
         if len(cves) > 1:
@@ -671,21 +700,109 @@ def _root_causes(
                 )
             )
         if plan and plan.rationale:
-            clean_rat = redact_report_text(plan.rationale)
+            raw_rat = plan.rationale
+            if enrichment and "\n\nGraph/RAG batch enrichment:" in raw_rat:
+                raw_rat = raw_rat.split("\n\nGraph/RAG batch enrichment:", 1)[0]
+            clean_rat = redact_report_text(raw_rat)
             insights.append(
                 SecurityInsight(
                     category="remediation_strategy",
                     text=clean_rat,
-                    generated_by=GeneratedBy.LLM
-                    if ("•" in clean_rat or "Developer Migration" in clean_rat)
-                    else GeneratedBy.RULES,
+                    generated_by=(
+                        GeneratedBy.RULES
+                        if enrichment
+                        else (
+                            GeneratedBy.LLM
+                            if ("•" in clean_rat or "Developer Migration" in clean_rat)
+                            else GeneratedBy.RULES
+                        )
+                    ),
                     source_references=source_ids or finding_ids,
                     evidence_availability=EvidenceAvailability.AVAILABLE,
                 )
             )
 
+        if enrichment:
+            cited_refs = tuple(
+                redact_report_text(str(cid))
+                for cid in (enrichment.get("cited_chunk_ids") or [])
+                if cid
+            ) or source_ids or finding_ids
+            llm_breaking = redact_report_text(
+                str(enrichment.get("breaking_change_assessment") or "").strip()
+            )
+            if llm_breaking:
+                insights.append(
+                    SecurityInsight(
+                        category="breaking_change_assessment",
+                        text=llm_breaking,
+                        generated_by=GeneratedBy.LLM,
+                        source_references=cited_refs,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
+            llm_risks = [
+                redact_report_text(str(r).strip())
+                for r in (enrichment.get("repository_risks") or [])
+                if str(r).strip()
+            ]
+            if llm_risks:
+                insights.append(
+                    SecurityInsight(
+                        category="repository_risks",
+                        text="; ".join(llm_risks[:4]),
+                        generated_by=GeneratedBy.LLM,
+                        source_references=cited_refs,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
+            llm_steps = [
+                redact_report_text(str(s).strip())
+                for s in (enrichment.get("migration_steps") or [])
+                if str(s).strip()
+            ]
+            if llm_steps:
+                insights.append(
+                    SecurityInsight(
+                        category="migration_guidance",
+                        text="; ".join(llm_steps[:4]),
+                        generated_by=GeneratedBy.LLM,
+                        source_references=cited_refs,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
+            llm_tests = [
+                redact_report_text(str(t).strip())
+                for t in (enrichment.get("suggested_tests") or [])
+                if str(t).strip()
+            ]
+            if llm_tests:
+                insights.append(
+                    SecurityInsight(
+                        category="suggested_tests",
+                        text="; ".join(llm_tests[:4]),
+                        generated_by=GeneratedBy.LLM,
+                        source_references=cited_refs,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
+            llm_approval = redact_report_text(
+                str(enrichment.get("approval_summary") or "").strip()
+            )
+            if llm_approval:
+                insights.append(
+                    SecurityInsight(
+                        category="approval_summary",
+                        text=llm_approval,
+                        generated_by=GeneratedBy.LLM,
+                        source_references=cited_refs,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
+
         if (
-            installed
+            not enrichment
+            and installed
             and target
             and installed not in ("UNKNOWN", "none")
             and target not in ("UNKNOWN", "none", "latest", "env-var")
@@ -730,15 +847,16 @@ def _root_causes(
                         )
                     )
 
-        insights.append(
-            SecurityInsight(
-                category="verification_guidance",
-                text=f"Run automated test suite and execute a post-fix security rescan to confirm {len(cves)} CVE(s) in {package} are resolved.",
-                generated_by=GeneratedBy.RULES,
-                source_references=finding_ids,
-                evidence_availability=EvidenceAvailability.AVAILABLE,
+        if not enrichment:
+            insights.append(
+                SecurityInsight(
+                    category="verification_guidance",
+                    text=f"Run automated test suite and execute a post-fix security rescan to confirm {len(cves)} CVE(s) in {package} are resolved.",
+                    generated_by=GeneratedBy.RULES,
+                    source_references=finding_ids,
+                    evidence_availability=EvidenceAvailability.AVAILABLE,
+                )
             )
-        )
         options: tuple[RemediationOption, ...] = ()
         if plan:
             options = (
@@ -786,7 +904,14 @@ def _root_causes(
             )
         )
         remaining: list[str] = []
-        if execution.tests != StepState.EXECUTED:
+        if enrichment:
+            for step in (enrichment.get("migration_steps") or [])[:3]:
+                if str(step).strip():
+                    remaining.append(redact_report_text(str(step).strip()))
+            for test_item in (enrichment.get("suggested_tests") or [])[:2]:
+                if str(test_item).strip():
+                    remaining.append(f"Verify test: {redact_report_text(str(test_item).strip())}")
+        if execution.tests != StepState.EXECUTED and not remaining:
             remaining.append("Run and review relevant build and test suites.")
         if execution.rescan != StepState.EXECUTED:
             remaining.append(
@@ -841,14 +966,36 @@ def _root_causes(
             if execution.patch == StepState.EXECUTED
         )
         bump = _bump_class(installed, target, ecosystem)
-        if bump == "major":
+        llm_breaking_note = (
+            redact_report_text(str(enrichment.get("breaking_change_assessment") or "").strip())
+            if enrichment
+            else ""
+        )
+        llm_migr_steps = (
+            [
+                redact_report_text(str(s).strip())
+                for s in (enrichment.get("migration_steps") or [])
+                if str(s).strip()
+            ]
+            if enrichment
+            else []
+        )
+        if llm_breaking_note:
+            breaking_notes = llm_breaking_note
+        elif bump == "major":
             breaking_notes = f"Major SemVer leap from {installed} to {target}. Breaking API changes and deprecations may affect existing callsites."
-            migr_notes = "Review upstream migration guide, update deprecated callsites, and run integration test suite."
         elif bump in ("minor", "patch"):
             breaking_notes = f"Backward-compatible {bump} version bump from {installed} to {target}. No breaking API changes expected."
-            migr_notes = "Verify existing unit tests pass cleanly after bump."
         else:
             breaking_notes = "No version bump proposed; manual review required."
+
+        if llm_migr_steps:
+            migr_notes = "; ".join(llm_migr_steps[:4])
+        elif bump == "major":
+            migr_notes = "Review upstream migration guide, update deprecated callsites, and run integration test suite."
+        elif bump in ("minor", "patch"):
+            migr_notes = "Verify existing unit tests pass cleanly after bump."
+        else:
             migr_notes = "Consult security advisory for workaround guidance."
 
         reports.append(
@@ -1517,20 +1664,63 @@ def _build_strategic_decisions(
             )
         )
 
+    enrichment_by_pkg: dict[str, dict[str, Any]] = {}
+    for plan in state.plans:
+        enr = getattr(plan, "llm_enrichment", None)
+        if isinstance(enr, dict) and enr:
+            pkg_key = str(getattr(plan, "target_package", None) or getattr(plan, "root_cause_id", ""))
+            if pkg_key:
+                enrichment_by_pkg[pkg_key] = enr
+
     # 2. Major Upgrades & Breaking Changes
     major_roots = [r for r in roots if r.bump_class == "major" and r.target_version]
     if major_roots:
         major_pkgs = tuple(dict.fromkeys(r.package for r in major_roots))
+        llm_highlights: list[str] = []
+        llm_actions: list[str] = []
+        llm_cites: list[str] = []
+        for r in major_roots:
+            enr = enrichment_by_pkg.get(r.package)
+            if not enr:
+                continue
+            assess = redact_report_text(str(enr.get("breaking_change_assessment") or "").strip())
+            if assess and len(llm_highlights) < 3:
+                llm_highlights.append(f"{r.package}: {assess}")
+            for step in (enr.get("migration_steps") or [])[:2]:
+                clean_step = redact_report_text(str(step).strip())
+                if clean_step and clean_step not in llm_actions and len(llm_actions) < 4:
+                    llm_actions.append(f"{r.package}: {clean_step}")
+            for cid in (enr.get("cited_chunk_ids") or [])[:2]:
+                clean_cid = redact_report_text(str(cid).strip())
+                if clean_cid and clean_cid not in llm_cites:
+                    llm_cites.append(clean_cid)
+
+        finding_text = (
+            f"Identified {len(major_roots)} major version upgrade(s) ({', '.join(major_pkgs[:4])}{'...' if len(major_pkgs) > 4 else ''}). "
+            f"Key AI assessments — {' | '.join(llm_highlights)}"
+            if llm_highlights
+            else f"Identified {len(major_roots)} major version upgrade(s) across frameworks and dependencies ({', '.join(major_pkgs[:4])}{'...' if len(major_pkgs) > 4 else ''})."
+        )
+        rec_text = (
+            "Recommended migration actions: " + "; ".join(llm_actions)
+            if llm_actions
+            else "Do not auto-apply major bumps across production code. Isolate into staged branches and execute full integration test suites with migration audits."
+        )
+        ev_text = (
+            f"LLM analysis grounded in advisories ({', '.join(llm_cites[:6])}) and SemVer boundary analysis across {len(major_roots)} plan(s)."
+            if llm_cites
+            else f"SemVer boundary leap analysis across {len(major_roots)} candidate plans."
+        )
         decisions.append(
             StrategicDecision(
                 category="breaking_upgrades",
                 title=f"Major Upgrades Require Compatibility Assessment ({len(major_roots)} packages)",
-                finding=f"Identified {len(major_roots)} major version upgrade(s) across frameworks and dependencies ({', '.join(major_pkgs[:4])}{'...' if len(major_pkgs) > 4 else ''}).",
+                finding=finding_text,
                 impact="Major version leaps risk introducing breaking API changes, removed functions, and runtime deprecations in downstream callsites.",
-                recommendation="Do not auto-apply major bumps across production code. Isolate into staged branches and execute full integration test suites with migration audits.",
+                recommendation=rec_text,
                 action_taken=f"Quarantined {len(major_roots)} major upgrade plans into security review queue with candidate version targets.",
                 human_decision="Engineering leads must review candidate diffs and authorize staged upgrades or assign refactoring sprints.",
-                evidence_summary=f"SemVer boundary leap analysis across {len(major_roots)} candidate plans.",
+                evidence_summary=ev_text,
                 packages_affected=major_pkgs,
                 count=len(major_roots),
             )
@@ -1541,11 +1731,25 @@ def _build_strategic_decisions(
         (g for g in approval_groups if g.group_type == "unapproved_dependencies"), None
     )
     if policy_group:
+        policy_notes: list[str] = []
+        for pkg_name in policy_group.target_packages:
+            enr = enrichment_by_pkg.get(pkg_name)
+            if not enr:
+                continue
+            summary = redact_report_text(str(enr.get("approval_summary") or "").strip())
+            if summary and len(policy_notes) < 2:
+                policy_notes.append(f"{pkg_name}: {summary}")
+        policy_finding = (
+            f"Corporate approval policy mandates human security authorization for {policy_group.plans_count} library update(s) not pre-approved in organizational policy. "
+            f"AI review notes — {' | '.join(policy_notes)}"
+            if policy_notes
+            else f"Corporate approval policy mandates human security authorization for {policy_group.plans_count} library update(s) not pre-approved in organizational policy."
+        )
         decisions.append(
             StrategicDecision(
                 category="corporate_policy",
                 title=f"Corporate Policy Governs Execution ({policy_group.plans_count} packages)",
-                finding=f"Corporate approval policy mandates human security authorization for {policy_group.plans_count} library update(s) not pre-approved in organizational policy.",
+                finding=policy_finding,
                 impact="Autonomous pipeline pauses at governance gates to maintain compliance and prevent unauthorized third-party library additions.",
                 recommendation="Audit and add trusted enterprise libraries to policies/approved_packages.yaml to enable zero-wait auto-remediation in future CI runs.",
                 action_taken="Generated prioritized approval plans and queued for batch authorization.",
