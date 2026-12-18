@@ -43,6 +43,7 @@ from vulnflow.core.coupling import (
     coupled_cluster_details,
     find_coupled_plan_clusters as _find_coupled_plan_clusters,
     lockfile_dependency_closure as _lockfile_dependency_closure,
+    lockfile_pinned_closures as _lockfile_pinned_closures,
 )
 from vulnflow.core.dedupe import DeduplicationEngine
 from vulnflow.core.redaction import redact_secrets
@@ -1233,7 +1234,11 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                     b_name = f"vulnflow/fix-{p0.root_cause_id.replace(':', '-').replace('PKG-', '')}"
                 dep_branch_groups.setdefault(b_name, []).extend(eco_plans)
         else:
-            lock_closure = _lockfile_dependency_closure(repo_p)
+            pinned_closure, top_versions = _lockfile_pinned_closures(repo_p)
+            lock_closure = {
+                pkg: {dep for dep, _ver in pairs}
+                for pkg, pairs in pinned_closure.items()
+            }
             plans_by_eco: dict[str, list[RemediationPlan]] = {}
             for p in dep_plans:
                 eco = infer_plan_ecosystem(p, state.ecosystem)
@@ -1241,7 +1246,13 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
 
             multi_eco = len(plans_by_eco) > 1
             for eco, eco_plans in plans_by_eco.items():
-                clusters = _find_coupled_plan_clusters(eco_plans, state.findings, lock_closure)
+                clusters = _find_coupled_plan_clusters(
+                    eco_plans,
+                    state.findings,
+                    lock_closure,
+                    pinned_closure=pinned_closure,
+                    top_versions=top_versions,
+                )
                 for cluster in clusters:
                     if len(cluster) == 1:
                         p = cluster[0]

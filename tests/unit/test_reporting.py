@@ -925,3 +925,17 @@ def test_execution_diagnostics_show_steps_and_pr_blockers() -> None:
     assert "No pull requests were opened in this execution." in md
     assert "Why PR(s) were not opened:" in md
 
+
+def test_technical_report_policy_table_shows_package_and_unlisted_label() -> None:
+    state = report_state(mode="pr")
+    state.plans[0].policy_result = PolicyResult(
+        status="unknown",
+        rule_matched="unknown_package:require_approval",
+        reason="Package is not on approved list; human authorization required",
+    )
+    report = build_run_report(state, generated_at=FIXED_TIME)
+    tech_html = generate_technical_html_report(report)
+    assert '<th scope="col">Package</th>' in tech_html
+    assert "<code>npm:lodash</code>" in tech_html
+    assert "Review Required (Unlisted)" in tech_html
+

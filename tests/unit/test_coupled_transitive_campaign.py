@@ -830,3 +830,118 @@ def test_supabase_approval_summary_annotates_coupled_bundle_for_remote_repo() ->
     assert by_id["PLAN-EXP"].coupled_reason is not None
     assert "npm:cookie-parser" in by_id["PLAN-EXP"].coupled_reason
     assert by_id["PLAN-CP"].coupled_plan_ids == ["PLAN-EXP"]
+
+
+def test_version_matched_coupling_separates_unrelated_debug_versions(tmp_path: Path) -> None:
+    """
+    Reproduces 13-package hairball when debug@2.6.8 is root-vulnerable while express/morgan use
+    debug@2.6.9, sequelize uses debug@3.2.7, and handlebars/mongoose use distinct async versions.
+    Only packages pinning the same vulnerable version (express, body-parser, cookie-parser via
+    cookie@0.3.1 & qs@6.5.1) stay bundled together.
+    """
+    from vulnflow.core.coupling import coupled_cluster_details
+
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "tight-coupling",
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/express": {
+                        "version": "4.16.0",
+                        "dependencies": {"body-parser": "1.18.2", "cookie": "0.3.1", "debug": "2.6.9", "qs": "6.5.1"},
+                    },
+                    "node_modules/express/node_modules/debug": {"version": "2.6.9"},
+                    "node_modules/body-parser": {
+                        "version": "1.18.2",
+                        "dependencies": {"debug": "2.6.9", "qs": "6.5.1"},
+                    },
+                    "node_modules/body-parser/node_modules/debug": {"version": "2.6.9"},
+                    "node_modules/cookie-parser": {
+                        "version": "1.4.3",
+                        "dependencies": {"cookie": "0.3.1"},
+                    },
+                    "node_modules/morgan": {"version": "1.9.0", "dependencies": {"debug": "2.6.9"}},
+                    "node_modules/morgan/node_modules/debug": {"version": "2.6.9"},
+                    "node_modules/sequelize": {"version": "4.37.0", "dependencies": {"debug": "^3.1.0"}},
+                    "node_modules/sequelize/node_modules/debug": {"version": "3.2.7"},
+                    "node_modules/handlebars": {"version": "4.0.11", "dependencies": {"async": "^1.4.0"}},
+                    "node_modules/mongoose": {"version": "5.0.0", "dependencies": {"async": "2.1.4"}},
+                    "node_modules/mongoose/node_modules/async": {"version": "2.1.4"},
+                    "node_modules/async": {"version": "1.5.2"},
+                    "node_modules/debug": {"version": "2.6.8"},
+                    "node_modules/cookie": {"version": "0.3.1"},
+                    "node_modules/qs": {"version": "6.5.1"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    findings = [
+        Finding(id="F-COOKIE", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:cookie", version="0.3.1", cve=["CVE-2024-47764"], severity=SeverityLevel.MEDIUM, location=LocationInfo(file_path="package-lock.json")),
+        Finding(id="F-DEBUG", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:debug", version="2.6.8", cve=["CVE-2017-20165"], severity=SeverityLevel.LOW, location=LocationInfo(file_path="package-lock.json")),
+        Finding(id="F-SEQ", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:sequelize", version="4.37.0", cve=["CVE-2019-10748"], severity=SeverityLevel.HIGH, location=LocationInfo(file_path="package-lock.json")),
+        Finding(id="F-HB", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:handlebars", version="4.0.11", cve=["CVE-2021-23369"], severity=SeverityLevel.HIGH, location=LocationInfo(file_path="package-lock.json")),
+        Finding(id="F-MG", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:mongoose", version="5.0.0", cve=["CVE-2023-3696"], severity=SeverityLevel.HIGH, location=LocationInfo(file_path="package-lock.json")),
+        Finding(id="F-MOR", type=FindingType.VULN, scanner="trivy", repo=str(tmp_path), package="npm:morgan", version="1.9.0", cve=["CVE-2019-5413"], severity=SeverityLevel.MEDIUM, location=LocationInfo(file_path="package-lock.json")),
+    ]
+    plans = [
+        RemediationPlan(id="P-EXP", root_cause_id="PKG-npm:express", finding_ids=["F-COOKIE"], action=RemediationAction.BUMP, target_package="npm:express", target_version="5.3.0"),
+        RemediationPlan(id="P-BP", root_cause_id="PKG-npm:body-parser", finding_ids=[], action=RemediationAction.BUMP, target_package="npm:body-parser", target_version="2.4.0"),
+        RemediationPlan(id="P-CP", root_cause_id="PKG-npm:cookie-parser", finding_ids=["F-COOKIE"], action=RemediationAction.BUMP, target_package="npm:cookie-parser", target_version="1.4.7"),
+        RemediationPlan(id="P-DBG", root_cause_id="PKG-npm:debug", finding_ids=["F-DEBUG"], action=RemediationAction.BUMP, target_package="npm:debug", target_version="4.4.0"),
+        RemediationPlan(id="P-MOR", root_cause_id="PKG-npm:morgan", finding_ids=["F-MOR"], action=RemediationAction.BUMP, target_package="npm:morgan", target_version="1.10.0"),
+        RemediationPlan(id="P-SEQ", root_cause_id="PKG-npm:sequelize", finding_ids=["F-SEQ"], action=RemediationAction.BUMP, target_package="npm:sequelize", target_version="6.37.0"),
+        RemediationPlan(id="P-HB", root_cause_id="PKG-npm:handlebars", finding_ids=["F-HB"], action=RemediationAction.BUMP, target_package="npm:handlebars", target_version="4.7.8"),
+        RemediationPlan(id="P-MG", root_cause_id="PKG-npm:mongoose", finding_ids=["F-MG"], action=RemediationAction.BUMP, target_package="npm:mongoose", target_version="9.12.2"),
+    ]
+
+    details = coupled_cluster_details(plans, findings, tmp_path, default_ecosystem="npm")
+    assert len(details) == 1
+    bundled_pkgs = {p.target_package for p in details[0]["plans"]}
+    assert bundled_pkgs == {"npm:express", "npm:body-parser", "npm:cookie-parser"}
+
+
+def test_supabase_summary_deduplicates_overlapping_run_bundles() -> None:
+    """Overlapping audit + finding clusters merge into one disjoint bundle instead of duplicate cards."""
+    from unittest.mock import MagicMock
+
+    fake_store = MagicMock()
+    fake_store.config.organization_slug = "demo-org"
+    fake_store.count_pending_runs.return_value = 1
+    fake_store.list_pending_summaries.return_value = [
+        {"plan_id": "P-A", "repository_key": "org/repo", "run_id": "RUN-1", "target_package": "npm:express", "action": "bump", "risk_tier": "review"},
+        {"plan_id": "P-B", "repository_key": "org/repo", "run_id": "RUN-1", "target_package": "npm:body-parser", "action": "bump", "risk_tier": "review"},
+        {"plan_id": "P-C", "repository_key": "org/repo", "run_id": "RUN-1", "target_package": "npm:cookie-parser", "action": "bump", "risk_tier": "review"},
+    ]
+    run_record = {
+        "run_id": "RUN-1",
+        "repo_path": "org/repo",
+        "evidence_snapshot": {
+            "findings": [
+                {"id": "F-C", "type": "vuln", "scanner": "trivy", "repo": "org/repo", "package": "npm:cookie", "version": "0.3.1", "cve": ["CVE-2024-47764"]}
+            ],
+            "pending_approval_plans": [
+                {"id": "P-A", "finding_ids": ["F-C"]},
+                {"id": "P-B", "finding_ids": []},
+                {"id": "P-C", "finding_ids": ["F-C"]},
+            ],
+            "audit_events": [
+                {
+                    "event_type": "COUPLED_APPROVAL_BUNDLE_DETECTED",
+                    "payload": {"plan_ids": ["P-A", "P-B", "P-C"], "shared_dependencies": ["qs", "cookie"]},
+                }
+            ],
+        },
+    }
+
+    with (
+        patch("api.routes.approvals.SupabaseStore.from_env", return_value=fake_store),
+        patch("api.routes.approvals.default_run_store.get_run", return_value=run_record),
+    ):
+        summary = get_approval_summary(repo_path="org/repo")
+
+    sets = [frozenset([p.id, *p.coupled_plan_ids]) for p in summary.plans]
+    assert len(set(sets)) == 1
+    assert sets[0] == frozenset({"P-A", "P-B", "P-C"})

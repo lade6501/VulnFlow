@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-18T07:43:57.639533+00:00",
+  "generated_at": "2026-12-18T08:13:48.718256+00:00",
   "source": "evals.ragas_eval",
   "threshold": 0.8,
   "scorer_modes": [
