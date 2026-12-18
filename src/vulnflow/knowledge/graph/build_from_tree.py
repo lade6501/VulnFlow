@@ -134,16 +134,19 @@ class DependencyGraph:
                 self.add_edge(prev_name, name_part)
             prev_name = name_part
 
-    def find_direct_ancestor(self, package_name: str) -> Optional[str]:
+    def find_direct_ancestors(self, package_name: str) -> List[str]:
         """
-        Trace backwards from package_name through dependents to find the top-level
-        direct dependency that introduced it.
+        Trace backwards deterministically from package_name through dependents to find all
+        top-level direct manifest dependencies that introduce it.
         """
         clean_target = package_name.replace("PKG-", "")
-        # Normalize ecosystem prefix
         ecosystem = "npm"
         bare_target = clean_target.split(":", 1)[1] if ":" in clean_target else clean_target
-        names_to_try = {clean_target, bare_target, f"{ecosystem}:{bare_target}"}
+        names_to_try = (
+            clean_target,
+            f"{ecosystem}:{bare_target}",
+            bare_target,
+        )
 
         matched_node = None
         for n in names_to_try:
@@ -152,15 +155,14 @@ class DependencyGraph:
                 break
 
         if not matched_node:
-            return None
+            return []
 
-        # If it is already direct, it is its own root cause
         if matched_node.is_direct:
-            return matched_node.name
+            return [matched_node.name]
 
-        # Breadth-first search backwards through dependents
-        queue: List[str] = list(matched_node.dependents)
+        queue: List[str] = sorted(matched_node.dependents)
         visited: Set[str] = set(queue)
+        ancestors: List[str] = []
 
         while queue:
             current_name = queue.pop(0)
@@ -169,14 +171,24 @@ class DependencyGraph:
                 continue
 
             if node.is_direct:
-                return node.name
+                if node.name not in ancestors:
+                    ancestors.append(node.name)
+                continue
 
-            for parent_name in node.dependents:
+            for parent_name in sorted(node.dependents):
                 if parent_name not in visited:
                     visited.add(parent_name)
                     queue.append(parent_name)
 
-        return None
+        return sorted(ancestors)
+
+    def find_direct_ancestor(self, package_name: str) -> Optional[str]:
+        """
+        Trace backwards deterministically from package_name through dependents to find the top-level
+        direct dependency that introduced it.
+        """
+        ancestors = self.find_direct_ancestors(package_name)
+        return ancestors[0] if ancestors else None
 
     def find_all_dependents(self, package_name: str) -> Set[str]:
         """Find all direct and transitive dependents of a package (for blast radius)."""

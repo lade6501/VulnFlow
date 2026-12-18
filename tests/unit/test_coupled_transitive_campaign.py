@@ -651,3 +651,109 @@ def test_pr_node_does_not_reuse_single_branch_remote_sha_for_coalesced_campaign_
     assert pr_calls[0].get("update_existing") is not True
     assert out.terminal_status == "completed"
     assert out.exit_code == 0
+
+
+def test_multi_parent_transitive_creates_coupled_cookie_parser_plan_with_parent_version(
+    tmp_path: Path,
+) -> None:
+    """
+    When express and cookie-parser in package.json both pin vulnerable npm:cookie@0.3.1
+    in package-lock.json, RootCauseAgent attributes cookie@0.3.1 to BOTH direct parents
+    deterministically, and PlannerAgent proposes cookie-parser@1.4.7 (parent latest version)
+    rather than cookie's 0.7.0 child version.
+    """
+    from vulnflow.agents.planner import PlannerAgent
+    from vulnflow.agents.rootcause import RootCauseAgent
+
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "cookie-multi-parent",
+                "version": "1.0.0",
+                "dependencies": {
+                    "express": "4.16.0",
+                    "cookie-parser": "1.4.3",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "cookie-multi-parent",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"dependencies": {"express": "4.16.0", "cookie-parser": "1.4.3"}},
+                    "node_modules/express": {
+                        "version": "4.16.0",
+                        "dependencies": {"cookie": "0.3.1"},
+                    },
+                    "node_modules/cookie-parser": {
+                        "version": "1.4.3",
+                        "dependencies": {"cookie": "0.3.1"},
+                    },
+                    "node_modules/cookie": {"version": "0.3.1"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    f_cookie = Finding(
+        id="FND-COOKIE",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo=str(tmp_path),
+        package="npm:cookie",
+        version="0.3.1",
+        cve=["CVE-2024-47764"],
+        fix_versions=["0.7.0"],
+        severity=SeverityLevel.MEDIUM,
+        location=LocationInfo(file_path="package-lock.json"),
+    )
+    f_express = Finding(
+        id="FND-EXPRESS",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo=str(tmp_path),
+        package="npm:express",
+        version="4.16.0",
+        cve=["CVE-2024-29041"],
+        fix_versions=["5.3.0"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="package-lock.json"),
+    )
+
+    rc_agent = RootCauseAgent()
+    groups = rc_agent.group_findings([f_cookie, f_express], repo_path=str(tmp_path), ecosystem="npm")
+    by_rc = {g["root_cause_id"]: g for g in groups}
+    assert "PKG-npm:cookie-parser" in by_rc
+    assert "PKG-npm:express" in by_rc
+    assert any(f["id"] == "FND-COOKIE" for f in by_rc["PKG-npm:cookie-parser"]["findings"])
+    assert any(f["id"] == "FND-COOKIE" for f in by_rc["PKG-npm:express"]["findings"])
+
+    planner = PlannerAgent(enable_llm=False)
+    with (
+        patch("vulnflow.agents.planner.latest_version", return_value="1.4.7"),
+        patch(
+            "vulnflow.agents.planner.registry_check",
+            return_value={"available": True, "confirmed": True},
+        ),
+    ):
+        cp_plan = planner.plan_remediation(
+            root_cause_id="PKG-npm:cookie-parser",
+            findings=[f_cookie],
+            ecosystem="npm",
+            is_transitive=True,
+        )
+        exp_plan = planner.plan_remediation(
+            root_cause_id="PKG-npm:express",
+            findings=[f_cookie, f_express],
+            ecosystem="npm",
+            is_transitive=True,
+        )
+
+    assert cp_plan.target_version == "1.4.7"
+    assert exp_plan.target_version == "5.3.0"
+    assert "from 4.16.0 to 5.3.0" in exp_plan.rationale

@@ -41,7 +41,7 @@ from vulnflow.llm.base import (
     LLMTimeoutError,
 )
 from vulnflow.mcp_servers.policy_server import policy_candidates, policy_check
-from vulnflow.mcp_servers.registry_server import registry_check
+from vulnflow.mcp_servers.registry_server import latest_version, registry_check
 from vulnflow.observability.audit_log import audit_logger
 from vulnflow.policy.engine import (
     extract_version_tokens,
@@ -424,16 +424,33 @@ class PlannerAgent:
         pol_result = PolicyResult.from_dict(pol_raw)
 
         # Gather all candidate fix versions from scanner findings
+        direct_pkg_findings = [
+            f
+            for f in findings
+            if f.package.replace("PKG-", "").split(":", 1)[-1].lower()
+            == clean_package.lower()
+        ]
         all_fix_versions: list[str] = []
-        finding_ids: list[str] = []
+        finding_ids: list[str] = [f.id for f in findings]
         cve_list: list[str] = []
-
         for f in findings:
-            finding_ids.append(f.id)
             cve_list.extend(f.cve)
-            for clean_v in extract_version_tokens(list(f.fix_versions)):
-                if clean_v not in all_fix_versions:
-                    all_fix_versions.append(clean_v)
+
+        candidate_source = direct_pkg_findings if direct_pkg_findings else findings
+        if direct_pkg_findings or not is_transitive:
+            for f in candidate_source:
+                for clean_v in extract_version_tokens(list(f.fix_versions)):
+                    if clean_v not in all_fix_versions:
+                        all_fix_versions.append(clean_v)
+        else:
+            latest_parent = latest_version(full_package, ecosystem)
+            if latest_parent:
+                all_fix_versions = extract_version_tokens([latest_parent])
+            if not all_fix_versions:
+                for f in candidate_source:
+                    for clean_v in extract_version_tokens(list(f.fix_versions)):
+                        if clean_v not in all_fix_versions:
+                            all_fix_versions.append(clean_v)
 
         # Sort candidate versions: prioritize stable releases over pre-releases (alphas, betas, RCs)
         stable_candidates = [v for v in all_fix_versions if not is_prerelease(v)]
@@ -566,7 +583,11 @@ class PlannerAgent:
                 rationale=f"No upstream fix version currently exists for {full_package} to resolve {len(cve_list)} vulnerability(ies). Recommended: apply compensating controls, monitor for upstream patches, or explore alternative libraries.",
             )
 
-        cur_version = findings[0].version if findings else "0.0.0"
+        cur_version = (
+            direct_pkg_findings[0].version
+            if direct_pkg_findings
+            else (findings[0].version if findings else "0.0.0")
+        )
         max_cvss = max(
             (float(a.get("cvss_score", 0.0)) for a in (advisories or [])), default=0.0
         )
