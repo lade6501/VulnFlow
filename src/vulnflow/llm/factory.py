@@ -10,7 +10,7 @@ import os
 from typing import Any, Dict, List, Optional, Type, Union
 
 from vulnflow.config import settings
-from vulnflow.llm.base import LLMClient, LLMMessage, LLMResponse
+from vulnflow.llm.base import LLMClient, LLMMessage, LLMProviderError, LLMResponse
 from vulnflow.llm.guard import RedactionGuard, default_guard
 from vulnflow.llm.providers.anthropic import AnthropicProvider
 from vulnflow.llm.providers.bedrock import BedrockProvider
@@ -54,10 +54,10 @@ ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, str]] = {
     },
     "nvidia": {
         "triage": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "planner": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "fixer": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "rootcause": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "verifier": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "planner": "meta/llama-3.3-70b-instruct",
+        "fixer": "qwen/qwen2.5-coder-32b-instruct",
+        "rootcause": "meta/llama-3.3-70b-instruct",
+        "verifier": "meta/llama-3.3-70b-instruct",
         "explainer": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "default": "nvidia/nemotron-3.5-lightning-30b-a3b",
     },
@@ -80,15 +80,17 @@ ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, str]] = {
         "default": "anthropic.claude-3-5-sonnet-20241022-v2:0",
     },
     "ollama": {
-        "triage": "llama3.1",
+        "triage": "llama3.2",
         "planner": "llama3.1",
-        "fixer": "llama3.1",
+        "fixer": "qwen2.5-coder",
         "rootcause": "llama3.1",
         "verifier": "llama3.1",
-        "explainer": "llama3.1",
+        "explainer": "llama3.2",
         "default": "llama3.1",
     },
 }
+
+KNOWN_ROLES = ("triage", "planner", "fixer", "rootcause", "verifier", "explainer", "default")
 
 
 class GuardedRecorderClient(LLMClient):
@@ -148,13 +150,42 @@ class GuardedRecorderClient(LLMClient):
                 )
 
         # 3. Call underlying provider client with bounded rate-limit/timeout retries
-        response = self.inner_client.complete_with_retry(
-            messages=messages,
-            model=active_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
-        )
+        # and automatic safe fallback to the provider default model if a role model is unavailable.
+        try:
+            response = self.inner_client.complete_with_retry(
+                messages=messages,
+                model=active_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            )
+        except LLMProviderError as exc:
+            provider_name = self.get_provider_name().lower()
+            fallback_model = ROLE_MODEL_DEFAULTS.get(provider_name, {}).get("default")
+            err_lower = str(exc).lower()
+            is_model_missing = (
+                getattr(exc, "status_code", None) == 404
+                or "not found" in err_lower
+                or "does not exist" in err_lower
+                or "unknown model" in err_lower
+            )
+            if fallback_model and active_model != fallback_model and is_model_missing:
+                logger.warning(
+                    "Role model '%s' unavailable on %s (%s); falling back to '%s'",
+                    active_model,
+                    provider_name,
+                    exc,
+                    fallback_model,
+                )
+                response = self.inner_client.complete_with_retry(
+                    messages=messages,
+                    model=fallback_model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    **kwargs,
+                )
+            else:
+                raise
 
         # 4. Record if recording mode is active
         if self.recorder and self.recorder.mode in ("RECORD", "AUTO"):
@@ -197,9 +228,16 @@ def create_llm_client(
     """
     clean_role = role.lower()
 
-    # Determine provider: parameter override -> role config -> global config -> 'ollama'
+    # Determine provider: parameter override -> env/role config -> global config -> 'ollama'
+    role_provider_env = (
+        os.getenv(f"VULNFLOW_LLM_PROVIDER_{clean_role.upper()}")
+        or os.getenv(f"VULNFLOW_ROLE_PROVIDER_{clean_role.upper()}")
+        or os.getenv(f"ROLE_PROVIDER_{clean_role.upper()}")
+        or ""
+    ).strip()
     target_provider = (
         provider
+        or role_provider_env
         or settings.role_providers.get(clean_role)
         or settings.llm.provider
         or "ollama"
@@ -210,23 +248,30 @@ def create_llm_client(
             f"Unsupported LLM provider '{target_provider}'. Supported: {list(PROVIDER_REGISTRY.keys())}"
         )
 
-    # Check for configured provider-specific or global model in environment/settings
+    # Check for configured role-specific, provider-specific, or global model in environment/settings
+    role_model_env = (
+        os.getenv(f"VULNFLOW_LLM_MODEL_{clean_role.upper()}")
+        or os.getenv(f"VULNFLOW_ROLE_MODEL_{clean_role.upper()}")
+        or os.getenv(f"ROLE_MODEL_{clean_role.upper()}")
+        or ""
+    ).strip()
     prov_model_env = (
-        settings.provider_models.get(target_provider)
-        or os.getenv(f"{target_provider.upper()}_MODEL")
+        os.getenv(f"{target_provider.upper()}_MODEL")
         or os.getenv(f"VULNFLOW_{target_provider.upper()}_MODEL")
+        or settings.provider_models.get(target_provider)
     )
     global_model_env = os.getenv("VULNFLOW_LLM_MODEL") or os.getenv("LLM_MODEL")
 
     # Determine model resolution:
     # 1. Parameter override ('model')
-    # 2. Role-specific model override (e.g., VULNFLOW_ROLE_MODEL_PLANNER)
+    # 2. Role-specific model override (VULNFLOW_LLM_MODEL_<ROLE>, VULNFLOW_ROLE_MODEL_<ROLE>, ROLE_MODEL_<ROLE>)
     # 3. Provider-specific model from .env (e.g. OPENROUTER_MODEL, NVIDIA_MODEL, OPENAI_MODEL)
     # 4. Global model from .env (VULNFLOW_LLM_MODEL, LLM_MODEL)
     # 5. Role default recommended for this provider (from ROLE_MODEL_DEFAULTS)
     # 6. Global fallback from settings or provider default
     target_model = (
         model
+        or (role_model_env if role_model_env else None)
         or settings.role_models.get(clean_role)
         or prov_model_env
         or global_model_env
@@ -265,3 +310,15 @@ def create_llm_client(
         return GuardedRecorderClient(inner_client=base_client, guard=guard, recorder=recorder)
 
     return base_client
+
+
+def get_role_routing_table(provider: Optional[str] = None) -> Dict[str, Dict[str, str]]:
+    """Return resolved provider and model per agent role for diagnostics and UI inspection."""
+    table: Dict[str, Dict[str, str]] = {}
+    for role_name in KNOWN_ROLES:
+        client = create_llm_client(role=role_name, provider=provider, enable_guard=False, recorder_mode="LIVE")
+        table[role_name] = {
+            "provider": client.get_provider_name(),
+            "model": client.default_model,
+        }
+    return table

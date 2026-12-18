@@ -39,6 +39,7 @@ from api.routes.auth import (
     handle_auth_otp_verify,
     handle_auth_session,
 )
+from api.routes.copilot import ask_workspace_copilot
 from api.routes.events import (
     async_iter_sse_events,
     get_events_config,
@@ -226,6 +227,25 @@ try:
             question=str(body.get("question", "")),
             limit=limit,
             assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+        )
+
+    @app.post("/api/copilot/ask")
+    async def api_copilot_ask(request: Request) -> dict[str, Any]:
+        try:
+            raw = await _bounded_request_body(request)
+            body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        except RequestBodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="JSON object expected")
+        run_id = str(body["run_id"]).strip() if body.get("run_id") else None
+        plan_id = str(body["plan_id"]).strip() if body.get("plan_id") else None
+        return ask_workspace_copilot(
+            question=str(body.get("question", "")),
+            run_id=run_id,
+            plan_id=plan_id,
         )
 
     @app.get("/api/runs/{run_id}")

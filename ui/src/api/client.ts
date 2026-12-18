@@ -682,6 +682,46 @@ export async function askExecutiveCopilot(
   return res.json();
 }
 
+export interface WorkspaceCopilotResponse {
+  status: 'ok' | 'unavailable' | 'blocked' | 'error';
+  answer?: string;
+  scope?: string;
+  run_id?: string | null;
+  citations?: string[];
+  provider?: string;
+  model?: string;
+  usage?: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+  };
+  generated_at?: string;
+  error?: string;
+}
+
+export async function askWorkspaceCopilot(
+  question: string,
+  options: { runId?: string | null; planId?: string | null } = {},
+): Promise<WorkspaceCopilotResponse> {
+  const res = await fetch(`${API_BASE}/api/copilot/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      question,
+      run_id: options.runId || undefined,
+      plan_id: options.planId || undefined,
+    }),
+  });
+  if (!res.ok) {
+    const detail = res.status === 404 || res.status === 405
+      ? `HTTP ${res.status} — restart the VulnFlow backend server to load /api/copilot/ask.`
+      : `Copilot request failed (HTTP ${res.status})`;
+    throw new Error(detail);
+  }
+  return res.json() as Promise<WorkspaceCopilotResponse>;
+}
+
 export interface DependencyFinding {
   id?: string;
   type?: string;

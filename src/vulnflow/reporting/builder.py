@@ -799,9 +799,34 @@ def _root_causes(
                         evidence_availability=EvidenceAvailability.AVAILABLE,
                     )
                 )
+            triage_info = enrichment.get("triage")
+            if isinstance(triage_info, dict) and triage_info.get("rationale"):
+                reach_lbl = redact_report_text(str(triage_info.get("reachability") or "unknown"))
+                prio_lbl = redact_report_text(str(triage_info.get("exploitability_priority") or "medium"))
+                triage_rat = redact_report_text(str(triage_info.get("rationale") or "").strip())
+                insights.append(
+                    SecurityInsight(
+                        category="reachability_triage",
+                        text=f"[{reach_lbl} | {prio_lbl}] {triage_rat}",
+                        generated_by=(
+                            GeneratedBy.LLM
+                            if triage_info.get("source") == "llm"
+                            else GeneratedBy.RULES
+                        ),
+                        source_references=tuple(
+                            redact_report_text(str(f))
+                            for f in (triage_info.get("evidence_files") or [])
+                            if f
+                        ) or finding_ids,
+                        evidence_availability=EvidenceAvailability.AVAILABLE,
+                    )
+                )
 
+        has_llm_plan_prose = bool(
+            enrichment and str(enrichment.get("breaking_change_assessment") or "").strip()
+        )
         if (
-            not enrichment
+            not has_llm_plan_prose
             and installed
             and target
             and installed not in ("UNKNOWN", "none")
@@ -847,7 +872,7 @@ def _root_causes(
                         )
                     )
 
-        if not enrichment:
+        if not has_llm_plan_prose:
             insights.append(
                 SecurityInsight(
                     category="verification_guidance",
@@ -1629,6 +1654,45 @@ def _build_strategic_decisions(
 ) -> tuple[StrategicDecision, ...]:
     """Generate high-priority, cross-cutting strategic AI conclusions for executive leadership."""
     decisions: list[StrategicDecision] = []
+
+    exec_briefs = _event_payloads(state, "EXECUTIVE_AI_BRIEF_GENERATED")
+    if exec_briefs:
+        brief = exec_briefs[-1]
+        headline = redact_report_text(str(brief.get("headline") or "").strip())
+        priorities = [
+            redact_report_text(str(p).strip())
+            for p in (brief.get("top_priorities") or [])
+            if str(p).strip()
+        ]
+        sequence = redact_report_text(str(brief.get("merge_and_test_sequence") or "").strip())
+        diagnosis = redact_report_text(str(brief.get("failure_diagnosis") or "").strip())
+        overall_rec = redact_report_text(str(brief.get("overall_recommendation") or "").strip())
+        brief_model = redact_report_text(
+            f"{brief.get('provider') or 'llm'}/{brief.get('model') or 'default'}"
+        )
+        if headline:
+            decisions.append(
+                StrategicDecision(
+                    category="executive_ai_brief",
+                    title="AI Executive Security Briefing",
+                    finding=headline,
+                    impact=(
+                        "Top priorities: " + "; ".join(priorities[:3])
+                        if priorities
+                        else "Prioritized remediation plan across repository dependencies."
+                    ),
+                    recommendation=overall_rec or sequence or "Follow prioritized remediation sequence.",
+                    action_taken=sequence or "Synthesized run-level triage, call-site usage, and policy posture.",
+                    human_decision=(
+                        f"Failure note: {diagnosis}"
+                        if diagnosis
+                        else "Review prioritized packages and approve staged remediation batches."
+                    ),
+                    evidence_summary=f"Run-level LLM synthesis ({brief_model}).",
+                    packages_affected=tuple(dict.fromkeys(r.package for r in roots))[:8],
+                    count=len(roots),
+                )
+            )
 
     # 1. Automated Low-Risk Remediation
     if fixes > 0 or pr_summaries:

@@ -14,6 +14,7 @@ import PolicyExceptions from './pages/PolicyExceptions';
 import Expiry from './pages/Expiry';
 import Metrics from './pages/Metrics';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { CopilotDrawer } from './components/CopilotDrawer';
 import {
   IconShield,
   IconScale,
@@ -79,6 +80,7 @@ function readRoute(): RouteState {
 export function App() {
   const [route, setRoute] = useState<RouteState>(readRoute);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
 
   const [runsPageNum, setRunsPageNum] = useState(1);
   const [runsStatusFilter, setRunsStatusFilter] = useState('all');
@@ -288,6 +290,15 @@ export function App() {
             )}
             <button
               type="button"
+              onClick={() => setCopilotOpen(true)}
+              className="dashboard-button"
+              aria-label="Open Ask VulnFlow Copilot"
+              title="Ask VulnFlow Copilot"
+            >
+              Ask VulnFlow
+            </button>
+            <button
+              type="button"
               onClick={() => void refreshApprovals()}
               disabled={approvalsQuery.isFetching}
               aria-label="Refresh approval status"
@@ -304,6 +315,12 @@ export function App() {
           </ErrorBoundary>
         </main>
       </div>
+      <CopilotDrawer
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        runId={selectedRunId}
+        activeTab={activeTab}
+      />
     </div>
   );
 }

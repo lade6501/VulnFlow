@@ -23,6 +23,7 @@ from vulnflow.agents.fixer import default_fixer_agent
 from vulnflow.agents.planner import default_planner_agent, scan_repo_package_usage
 from vulnflow.agents.rootcause import default_rootcause_agent
 from vulnflow.agents.secrets import default_secrets_agent
+from vulnflow.agents.triage import default_triage_agent
 from vulnflow.agents.verifier import default_verifier_agent
 from vulnflow.config import settings
 from vulnflow.contracts.finding import Finding, FindingType
@@ -460,7 +461,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                     pkg_eco,
                 )
                 if default_planner_agent.enable_llm
-                and getattr(plan, "risk_tier", None) == RiskTier.REVIEW
+                and default_planner_agent.enrichment_mode != "off"
                 else {}
             )
             plan_contexts[plan.id] = {
@@ -495,11 +496,108 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                 },
             )
 
+        triage_by_plan: dict[str, dict[str, Any]] = {}
+        if (
+            default_planner_agent.enable_llm
+            and default_planner_agent.enrichment_mode != "off"
+            and plans
+        ):
+            triage_items: list[dict[str, Any]] = []
+            for plan in plans:
+                ctx = plan_contexts.get(plan.id, {})
+                adv_texts = [
+                    f"{a.get('title', '')} {a.get('description', '')}".strip()
+                    for a in (ctx.get("advisories") or [])[:2]
+                    if isinstance(a, dict)
+                ]
+                max_cvss = max(
+                    (
+                        float(a.get("cvss_score", 0.0))
+                        for a in (ctx.get("advisories") or [])
+                        if isinstance(a, dict)
+                    ),
+                    default=0.0,
+                )
+                triage_items.append(
+                    {
+                        "plan_id": plan.id,
+                        "package": plan.target_package or plan.root_cause_id,
+                        "cves": [
+                            c
+                            for a in (ctx.get("advisories") or [])
+                            if isinstance(a, dict) and a.get("cve")
+                            for c in ([a.get("cve")] if isinstance(a.get("cve"), str) else [])
+                        ],
+                        "max_cvss": max_cvss,
+                        "is_direct": bool(ctx.get("is_direct", True)),
+                        "repo_usage": ctx.get("repo_usage") or {},
+                        "advisory_summary": " | ".join(adv_texts),
+                    }
+                )
+            triage_by_plan = default_triage_agent.assess_batch(triage_items)
+            for plan in plans:
+                verdict = triage_by_plan.get(plan.id)
+                if verdict:
+                    existing_enr = (
+                        dict(plan.llm_enrichment)
+                        if isinstance(plan.llm_enrichment, dict)
+                        else {}
+                    )
+                    existing_enr["triage"] = verdict
+                    if plan_contexts.get(plan.id, {}).get("repo_usage"):
+                        existing_enr.setdefault(
+                            "repo_usage",
+                            plan_contexts[plan.id]["repo_usage"],
+                        )
+                    plan.llm_enrichment = existing_enr
+            if triage_by_plan:
+                state.append_audit(
+                    "TRIAGE_REACHABILITY_COMPLETED",
+                    "triage_agent",
+                    {
+                        "plans_triaged": len(triage_by_plan),
+                        "prod_reachable": sum(
+                            1
+                            for v in triage_by_plan.values()
+                            if v.get("reachability") == "prod_reachable"
+                        ),
+                        "test_only": sum(
+                            1
+                            for v in triage_by_plan.values()
+                            if v.get("reachability") == "test_only"
+                        ),
+                    },
+                )
+
         plans = default_planner_agent.enrich_plans_batch(
             plans,
             plan_contexts,
             repo_path=state.repo_path,
         )
+
+        if (
+            default_planner_agent.enable_llm
+            and default_planner_agent.enrichment_mode != "off"
+            and plans
+        ):
+            secrets_count = sum(
+                1
+                for g in state.root_cause_groups
+                if "secret" in str(g.get("root_cause_id", "")).lower()
+            )
+            exec_brief = default_planner_agent.synthesize_executive_briefing(
+                plans=plans,
+                contexts=plan_contexts,
+                triage_by_plan=triage_by_plan,
+                secrets_count=secrets_count,
+                repo_path=state.repo_path,
+            )
+            if exec_brief:
+                state.append_audit(
+                    "EXECUTIVE_AI_BRIEF_GENERATED",
+                    "planner_agent",
+                    exec_brief,
+                )
 
         # Persist one plan event after batch enrichment so reports see final rationale and usage.
         for plan in plans:
