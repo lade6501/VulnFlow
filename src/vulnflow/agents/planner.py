@@ -1383,6 +1383,7 @@ class PlannerAgent:
                 opts.update(
                     chat_template_kwargs={"enable_thinking": False},
                     max_tokens=None,
+                    retry_on_length=False,
                     stream=False,
                 )
             response = self.client.structured_complete(

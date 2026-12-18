@@ -54,10 +54,10 @@ ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, str]] = {
     },
     "nvidia": {
         "triage": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "planner": "meta/llama-3.3-70b-instruct",
+        "planner": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "fixer": "qwen/qwen2.5-coder-32b-instruct",
-        "rootcause": "meta/llama-3.3-70b-instruct",
-        "verifier": "meta/llama-3.3-70b-instruct",
+        "rootcause": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "verifier": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "explainer": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "default": "nvidia/nemotron-3.5-lightning-30b-a3b",
     },
@@ -164,11 +164,14 @@ class GuardedRecorderClient(LLMClient):
             fallback_model = ROLE_MODEL_DEFAULTS.get(provider_name, {}).get("default")
             err_lower = str(exc).lower()
             is_model_missing = (
-                getattr(exc, "status_code", None) == 404
+                getattr(exc, "status_code", None) in {404, 410}
                 or "not found" in err_lower
                 or "does not exist" in err_lower
                 or "unknown model" in err_lower
                 or "model_not_found" in err_lower
+                or "gone" in err_lower
+                or "retired" in err_lower
+                or "deprecated" in err_lower
             )
             if fallback_model and active_model != fallback_model and is_model_missing:
                 logger.warning(
