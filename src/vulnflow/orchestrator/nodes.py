@@ -454,10 +454,15 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
             }
             if recent_runs is None:
                 recent_runs = _load_recent_runs_for_planning()
+            scan_pkg = (
+                clean_rc
+                if getattr(plan, "action", None) == RemediationAction.REPLACE
+                else (plan.target_package or clean_rc)
+            )
             repo_usage = (
                 scan_repo_package_usage(
                     state.repo_path,
-                    plan.target_package or clean_rc,
+                    scan_pkg,
                     pkg_eco,
                 )
                 if default_planner_agent.enable_llm
@@ -521,7 +526,11 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                 triage_items.append(
                     {
                         "plan_id": plan.id,
-                        "package": plan.target_package or plan.root_cause_id,
+                        "package": (
+                            plan.root_cause_id.replace("PKG-", "")
+                            if getattr(plan, "action", None) == RemediationAction.REPLACE
+                            else (plan.target_package or plan.root_cause_id)
+                        ),
                         "cves": [
                             c
                             for a in (ctx.get("advisories") or [])

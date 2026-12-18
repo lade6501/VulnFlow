@@ -63,7 +63,7 @@ class _FallbackProbeProvider(LLMClient):
         active = model or self.default_model
         self.models_called.append(active)
         if active != ROLE_MODEL_DEFAULTS["nvidia"]["default"]:
-            raise LLMError("Nvidia NIM API error (404): Model not found", provider="nvidia", status_code=404)
+            raise LLMError("Nvidia NIM API error (410): Model gone", provider="nvidia", status_code=410)
         return LLMResponse(
             content="ok-fallback",
             model=active,
@@ -86,7 +86,7 @@ def test_role_based_model_routing_and_fallback(monkeypatch: pytest.MonkeyPatch) 
 
     table = get_role_routing_table("nvidia")
     assert table["triage"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
-    assert table["planner"]["model"] == "meta/llama-3.3-70b-instruct"
+    assert table["planner"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
     assert table["fixer"]["model"] == "qwen/qwen2.5-coder-32b-instruct"
 
     monkeypatch.setenv("VULNFLOW_LLM_MODEL_FIXER", "custom/fixer-model")
