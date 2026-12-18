@@ -214,6 +214,7 @@ class EvaluatedRule(ReportModel):
     rule: str
     status: str
     evidence: str | None = None
+    package: str | None = None
 
 
 class ApprovalDecision(ReportModel):

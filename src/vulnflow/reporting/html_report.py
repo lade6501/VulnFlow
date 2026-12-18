@@ -648,8 +648,12 @@ def generate_technical_html_report(report: RunReport | VulnFlowState) -> str:
     snapshot = _canonical(report)
     title = "Technical Remediation & Evidence Report"
     policy_rows = "".join(
-        f"<tr><td>{_escape(rule.rule)}</td><td>{_badge(rule.status)}</td>"
-        f"<td>{_escape(rule.evidence)}</td></tr>"
+        "<tr>"
+        f"<td><code>{_escape(rule.package or '—')}</code></td>"
+        f"<td>{_escape(rule.rule)}</td>"
+        f"<td>{_badge('Review Required (Unlisted)', tone='warn') if (rule.status == 'unknown' and 'unknown_package' in rule.rule) else _badge(rule.status)}</td>"
+        f"<td>{_escape(rule.evidence)}</td>"
+        "</tr>"
         for rule in snapshot.policy_and_compliance.evaluated_rules
     )
     validation = (
@@ -683,7 +687,7 @@ def generate_technical_html_report(report: RunReport | VulnFlowState) -> str:
         + _section(
             "policy", "Policy and compliance evaluation", "shield",
             f"<p>Corporate policy status {_badge(snapshot.policy_and_compliance.policy_status)}</p>"
-            + _table("Policy evaluation", ("Rule", "Status", "Evidence"), policy_rows, "No rules recorded."),
+            + _table("Policy evaluation", ("Package", "Rule", "Status", "Evidence"), policy_rows, "No rules recorded."),
         )
         + _section(
             "risks", "Residual risk", "warning",

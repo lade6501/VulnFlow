@@ -240,7 +240,7 @@ def _annotate_coupled_approvals(
             )
         )
         if run_ids:
-            for rid in run_ids[:5]:
+            for rid in run_ids[:3]:
                 try:
                     run_rec = default_run_store.get_run(rid)
                 except Exception:
@@ -253,6 +253,9 @@ def _annotate_coupled_approvals(
                         plan_finding_ids,
                         audit_bundles,
                     )
+                    # Newest run with recorded bundles/findings already captures the latest lockfile graph.
+                    if audit_bundles or state_findings:
+                        break
         elif not state_findings and not audit_bundles:
             if runs_cache is None:
                 try:
@@ -297,27 +300,55 @@ def _annotate_coupled_approvals(
                 )
             )
 
-        # Merge clusters from both recorded CI lockfile bundles and transitive finding overlap.
-        coupled_groups: dict[tuple[str, ...], tuple[list[str], set[str]]] = {}
+        # Collect candidate clusters from recorded CI bundles and finding overlap, then merge
+        # overlapping plan IDs via Union-Find so every pending plan belongs to at most one bundle.
+        raw_clusters: list[tuple[list[str], set[str]]] = []
         for b_ids, b_shared in audit_bundles:
-            present = [pid for pid in b_ids if pid in item_by_id]
+            present = [pid for pid in dict.fromkeys(b_ids) if pid in item_by_id]
             if len(present) > 1:
-                key = tuple(sorted(present))
-                _, shared_acc = coupled_groups.setdefault(key, (present, set()))
-                shared_acc.update(b_shared)
+                raw_clusters.append((present, set(b_shared)))
 
         for detail in coupled_cluster_details(synth_plans, state_findings, repo_dir):
             cluster_ids = [p.id for p in detail["plans"]]
+            if len(cluster_ids) > 1:
+                raw_clusters.append(
+                    (cluster_ids, {str(s) for s in (detail.get("shared_dependencies") or [])})
+                )
+
+        parent_by_pid: dict[str, str] = {}
+
+        def _uf_find(x: str) -> str:
+            parent_by_pid.setdefault(x, x)
+            while parent_by_pid[x] != x:
+                parent_by_pid[x] = parent_by_pid[parent_by_pid[x]]
+                x = parent_by_pid[x]
+            return x
+
+        def _uf_union(a: str, b: str) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                parent_by_pid[rb] = ra
+
+        for c_ids, _ in raw_clusters:
+            first = c_ids[0]
+            _uf_find(first)
+            for nxt in c_ids[1:]:
+                _uf_union(first, nxt)
+
+        merged_ids: dict[str, list[str]] = {}
+        merged_shared: dict[str, set[str]] = {}
+        for c_ids, c_shared in raw_clusters:
+            root = _uf_find(c_ids[0])
+            bucket = merged_ids.setdefault(root, [])
+            for pid in c_ids:
+                if pid not in bucket:
+                    bucket.append(pid)
+            merged_shared.setdefault(root, set()).update(c_shared)
+
+        for root, cluster_ids in merged_ids.items():
             if len(cluster_ids) <= 1:
                 continue
-            key = tuple(sorted(cluster_ids))
-            existing_ids, shared_acc = coupled_groups.setdefault(key, (cluster_ids, set()))
-            if len(cluster_ids) > len(existing_ids):
-                coupled_groups[key] = (cluster_ids, shared_acc)
-            shared_acc.update(str(s) for s in (detail.get("shared_dependencies") or []))
-
-        for cluster_ids, shared_acc in coupled_groups.values():
-            shared = sorted(shared_acc)
+            shared = sorted(merged_shared.get(root, set()))
             shared_preview = ", ".join(shared[:6]) + (
                 f" (+{len(shared) - 6} more)" if len(shared) > 6 else ""
             )

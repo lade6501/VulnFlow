@@ -1114,7 +1114,20 @@ def _policy(state: VulnFlowState) -> PolicyCompliance:
             or "UNKNOWN"
         )
         reason = redact_report_text(getattr(plan.policy_result, "reason", None)) or None
-        rules.append(EvaluatedRule(rule=rule, status=status, evidence=reason))
+        pkg_label = (
+            redact_report_text(
+                plan.target_package or plan.root_cause_id.replace("PKG-", "")
+            )
+            or None
+        )
+        rules.append(
+            EvaluatedRule(
+                rule=rule,
+                status=status,
+                evidence=reason,
+                package=pkg_label,
+            )
+        )
         if plan.requires_approval:
             approvals.append(plan.id)
         if status not in {"approved"}:
