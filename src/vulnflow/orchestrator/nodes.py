@@ -1321,15 +1321,36 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                     (p for p in state.approved_plans if p.id == patch["plan_id"]), None
                 )
                 if plan:
-                    # 1. Attempt autonomous code refactoring via FixerAgent
-                    test_output = res.get("output", "")
-                    refactor_res = default_fixer_agent.attempt_code_refactor(
-                        plan=plan,
-                        test_output=test_output,
-                        repo_path=state.repo_path,
-                        branch=branch,
-                    )
-                    if refactor_res:
+                    # 1. Attempt iterative autonomous code refactoring via FixerAgent
+                    try:
+                        max_refactor_iters = max(
+                            1,
+                            min(4, int(os.getenv("VULNFLOW_FIXER_MAX_ITERATIONS", "2"))),
+                        )
+                    except ValueError:
+                        max_refactor_iters = 2
+
+                    refactor_history: list[dict[str, Any]] = []
+                    for _refactor_iter in range(max_refactor_iters):
+                        test_output = res.get("output", "")
+                        if refactor_history:
+                            refactor_res = default_fixer_agent.attempt_code_refactor(
+                                plan=plan,
+                                test_output=test_output,
+                                repo_path=state.repo_path,
+                                branch=branch,
+                                previous_attempts=refactor_history,
+                            )
+                        else:
+                            refactor_res = default_fixer_agent.attempt_code_refactor(
+                                plan=plan,
+                                test_output=test_output,
+                                repo_path=state.repo_path,
+                                branch=branch,
+                            )
+                        if not refactor_res:
+                            break
+
                         state.append_audit(
                             "CODE_REFACTORING_APPLIED",
                             "fixer_agent",
@@ -1354,9 +1375,9 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                             and retest_res.get("build_clean", False)
                             and retest_res.get("verification_available", True)
                         )
+                        res = retest_res
                         if retest_passed:
                             is_passed = True
-                            res = retest_res
                             state.append_audit(
                                 "BUILD_TEST_EXECUTED",
                                 "build_server",
@@ -1367,6 +1388,16 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                                     "refactored": True,
                                 },
                             )
+                            break
+
+                        refactor_history.append(
+                            {
+                                "file": refactor_res.get("file"),
+                                "old_code": refactor_res.get("old_code"),
+                                "new_code": refactor_res.get("new_code"),
+                                "error": retest_res.get("output", ""),
+                            }
+                        )
 
                     # 2. If refactoring was not applied or test still failed, trigger traditional failure analysis
                     if not is_passed:
