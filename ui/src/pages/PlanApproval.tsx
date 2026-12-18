@@ -536,6 +536,10 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
             const effectiveReason = detail?.reason ?? p.reason;
             const effectiveRationale = detail?.rationale ?? p.rationale;
             const effectiveDiff = detail?.diff ?? p.diff;
+            const coupledPlanIds = detail?.coupledPlanIds ?? p.coupledPlanIds ?? [];
+            const coupledPackages = detail?.coupledPackages ?? p.coupledPackages ?? [];
+            const sharedDependencies = detail?.sharedDependencies ?? p.sharedDependencies ?? [];
+            const coupledReason = detail?.coupledReason ?? p.coupledReason;
 
             return (
               <article
@@ -557,6 +561,11 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                       <span className="status-pill" data-tone="blue">
                         {ecosystemLabel(eco)}
                       </span>
+                      {coupledPlanIds.length > 0 && (
+                        <span className="status-pill" data-tone="amber">
+                          Coupled (+{coupledPlanIds.length})
+                        </span>
+                      )}
                       <h3 className="panel-title font-mono wrap-anywhere">
                         {p.targetPackage}
                       </h3>
@@ -602,6 +611,24 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                       </div>
                     ) : (
                       <>
+                        {coupledPlanIds.length > 0 && (
+                          <div className="dashboard-notice space-y-1.5" data-tone="amber">
+                            <p className="text-sm font-semibold">
+                              Coupled dependencies &mdash; approve together
+                            </p>
+                            <p className="panel-caption">
+                              {coupledReason ||
+                                `Shares transitive or lockfile edges with ${coupledPackages.join(', ')}. Approve together so shared pins resolve atomically.`}
+                            </p>
+                            <p className="panel-caption font-mono text-[11px] wrap-anywhere">
+                              Peer plan(s): {coupledPlanIds.join(', ')}
+                              {sharedDependencies.length > 0
+                                ? ` · Shared deps: ${sharedDependencies.join(', ')}`
+                                : ''}
+                            </p>
+                          </div>
+                        )}
+
                         <div className="grid gap-3 md:grid-cols-2">
                           <div className="evidence-block">
                             <h4 className="text-sm font-semibold mb-1">Why this needs review</h4>

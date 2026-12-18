@@ -63,6 +63,10 @@ class PendingApprovalResponse(ApprovalApiModel):
     diff: str = ""
     required_groups: list[str] = Field(default_factory=list, alias="requiredGroups")
     satisfied_groups: list[str] = Field(default_factory=list, alias="satisfiedGroups")
+    coupled_plan_ids: list[str] = Field(default_factory=list, alias="coupledPlanIds")
+    coupled_packages: list[str] = Field(default_factory=list, alias="coupledPackages")
+    shared_dependencies: list[str] = Field(default_factory=list, alias="sharedDependencies")
+    coupled_reason: str | None = Field(default=None, alias="coupledReason")
     created_at: str | None = Field(default=None, alias="createdAt")
 
 
@@ -88,6 +92,10 @@ class PendingApprovalSummaryItem(ApprovalApiModel):
     ecosystem: str | None = None
     required_groups: list[str] = Field(default_factory=list, alias="requiredGroups")
     satisfied_groups: list[str] = Field(default_factory=list, alias="satisfiedGroups")
+    coupled_plan_ids: list[str] = Field(default_factory=list, alias="coupledPlanIds")
+    coupled_packages: list[str] = Field(default_factory=list, alias="coupledPackages")
+    shared_dependencies: list[str] = Field(default_factory=list, alias="sharedDependencies")
+    coupled_reason: str | None = Field(default=None, alias="coupledReason")
     created_at: str | None = Field(default=None, alias="createdAt")
 
 
