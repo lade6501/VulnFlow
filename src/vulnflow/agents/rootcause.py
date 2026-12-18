@@ -6,7 +6,7 @@ Agent that traces transitive vulnerabilities through dependency graphs to their 
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from vulnflow.contracts.finding import Finding, FindingType
@@ -26,6 +26,7 @@ class RootCauseResult:
     is_direct: bool
     dependency_chain: list[str]
     explanation: str
+    all_direct_ancestors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,6 +95,7 @@ class RootCauseAgent:
             is_direct=is_direct,
             dependency_chain=chain,
             explanation=explanation,
+            all_direct_ancestors=list(res.get("all_direct_ancestors") or [rc_pkg]),
         )
 
     def group_findings(
@@ -105,24 +107,40 @@ class RootCauseAgent:
     ) -> list[dict[str, Any]]:
         """
         Group multiple findings by their common root cause parent dependency.
-        Collapses deep transitive findings under the single direct parent that brought them in.
+        When a vulnerable transitive dependency is pinned by multiple direct parents
+        in the lockfile graph, attribute it to every holding parent so they remediate together.
         """
         groups: dict[str, dict[str, Any]] = {}
 
         for f in findings:
             analysis = self.analyze_finding(f, graph=graph, repo_path=repo_path, ecosystem=ecosystem)
-            rc_id = analysis.root_cause_id
-
-            if rc_id not in groups:
-                groups[rc_id] = {
-                    "root_cause_id": rc_id,
-                    "root_cause_package": analysis.root_cause_package,
-                    "is_direct": analysis.is_direct,
-                    "dependency_chain": analysis.dependency_chain,
-                    "explanation": analysis.explanation,
-                    "findings": [],
-                }
-            groups[rc_id]["findings"].append(f.to_dict())
+            target_ancestors = (
+                analysis.all_direct_ancestors
+                if (not analysis.is_direct and analysis.all_direct_ancestors)
+                else [analysis.root_cause_package]
+            )
+            f_dict = f.to_dict()
+            for anc_pkg in target_ancestors:
+                rc_id = (
+                    analysis.root_cause_id
+                    if anc_pkg == analysis.root_cause_package
+                    else f"PKG-{anc_pkg}"
+                )
+                chain = (
+                    analysis.dependency_chain
+                    if anc_pkg == analysis.root_cause_package
+                    else [anc_pkg, f.package]
+                )
+                if rc_id not in groups:
+                    groups[rc_id] = {
+                        "root_cause_id": rc_id,
+                        "root_cause_package": anc_pkg,
+                        "is_direct": analysis.is_direct,
+                        "dependency_chain": chain,
+                        "explanation": analysis.explanation,
+                        "findings": [],
+                    }
+                groups[rc_id]["findings"].append(f_dict)
 
         logger.info(
             "RootCauseAgent grouped %d finding(s) into %d root cause cluster(s)",

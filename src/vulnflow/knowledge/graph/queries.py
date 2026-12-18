@@ -64,11 +64,24 @@ def find_root_cause(
     clean_pkg = package.replace("PKG-", "")
     full_pkg = f"{ecosystem}:{clean_pkg}" if ":" not in clean_pkg else clean_pkg
 
+    active_graph = graph
+    if active_graph is None and repo_path:
+        active_graph = _build_graph_for_repo(Path(repo_path), ecosystem)
+
+    graph_ancestors: List[str] = []
+    if active_graph:
+        raw_ancestors = active_graph.find_direct_ancestors(full_pkg) or active_graph.find_direct_ancestors(clean_pkg)
+        graph_ancestors = [
+            f"{ecosystem}:{a}" if ":" not in a else a
+            for a in raw_ancestors
+        ]
+
     # 1. Check explicit dependency_path provided by scanner finding
     if dependency_path and len(dependency_path) > 1:
         top_ancestor = dependency_path[0]
         full_top = f"{ecosystem}:{top_ancestor}" if ":" not in top_ancestor else top_ancestor
         is_direct = (full_top == full_pkg)
+        merged_ancestors = [full_top] + [a for a in graph_ancestors if a != full_top]
         return {
             "root_cause_id": f"PKG-{full_top}",
             "root_cause_package": full_top,
@@ -77,31 +90,26 @@ def find_root_cause(
             "affected_version": version or "0.0.0",
             "dependency_chain": dependency_path,
             "depth": len(dependency_path) - 1,
+            "all_direct_ancestors": merged_ancestors,
         }
 
-    # 2. Build graph from repo if graph is not provided
-    active_graph = graph
-    if active_graph is None and repo_path:
-        active_graph = _build_graph_for_repo(Path(repo_path), ecosystem)
+    # 2. Query the dependency graph
+    if graph_ancestors:
+        full_ancestor = graph_ancestors[0]
+        is_direct = (full_ancestor == full_pkg or full_ancestor.split(":", 1)[-1] == clean_pkg)
+        chain = [full_ancestor, full_pkg] if not is_direct else [full_pkg]
+        return {
+            "root_cause_id": f"PKG-{full_ancestor}",
+            "root_cause_package": full_ancestor,
+            "is_direct": is_direct,
+            "affected_package": full_pkg,
+            "affected_version": version or "0.0.0",
+            "dependency_chain": chain,
+            "depth": 0 if is_direct else 1,
+            "all_direct_ancestors": graph_ancestors if not is_direct else [full_ancestor],
+        }
 
-    # 3. Query the dependency graph
-    if active_graph:
-        ancestor = active_graph.find_direct_ancestor(full_pkg) or active_graph.find_direct_ancestor(clean_pkg)
-        if ancestor:
-            full_ancestor = f"{ecosystem}:{ancestor}" if ":" not in ancestor else ancestor
-            is_direct = (full_ancestor == full_pkg or ancestor == clean_pkg)
-            chain = [full_ancestor, full_pkg] if not is_direct else [full_pkg]
-            return {
-                "root_cause_id": f"PKG-{full_ancestor}",
-                "root_cause_package": full_ancestor,
-                "is_direct": is_direct,
-                "affected_package": full_pkg,
-                "affected_version": version or "0.0.0",
-                "dependency_chain": chain,
-                "depth": 0 if is_direct else 1,
-            }
-
-    # 4. Fallback: treat package as its own direct root cause
+    # 3. Fallback: treat package as its own direct root cause
     return {
         "root_cause_id": f"PKG-{full_pkg}",
         "root_cause_package": full_pkg,
@@ -110,6 +118,7 @@ def find_root_cause(
         "affected_version": version or "0.0.0",
         "dependency_chain": [full_pkg],
         "depth": 0,
+        "all_direct_ancestors": [full_pkg],
     }
 
 
