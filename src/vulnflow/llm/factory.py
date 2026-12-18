@@ -10,7 +10,7 @@ import os
 from typing import Any, Dict, List, Optional, Type, Union
 
 from vulnflow.config import settings
-from vulnflow.llm.base import LLMClient, LLMMessage, LLMProviderError, LLMResponse
+from vulnflow.llm.base import LLMClient, LLMError, LLMMessage, LLMResponse
 from vulnflow.llm.guard import RedactionGuard, default_guard
 from vulnflow.llm.providers.anthropic import AnthropicProvider
 from vulnflow.llm.providers.bedrock import BedrockProvider
@@ -159,7 +159,7 @@ class GuardedRecorderClient(LLMClient):
                 max_tokens=max_tokens,
                 **kwargs,
             )
-        except LLMProviderError as exc:
+        except LLMError as exc:
             provider_name = self.get_provider_name().lower()
             fallback_model = ROLE_MODEL_DEFAULTS.get(provider_name, {}).get("default")
             err_lower = str(exc).lower()
@@ -168,6 +168,7 @@ class GuardedRecorderClient(LLMClient):
                 or "not found" in err_lower
                 or "does not exist" in err_lower
                 or "unknown model" in err_lower
+                or "model_not_found" in err_lower
             )
             if fallback_model and active_model != fallback_model and is_model_missing:
                 logger.warning(
@@ -239,6 +240,7 @@ def create_llm_client(
         provider
         or role_provider_env
         or settings.role_providers.get(clean_role)
+        or (os.getenv("VULNFLOW_LLM_PROVIDER") or "").strip()
         or settings.llm.provider
         or "ollama"
     ).lower()

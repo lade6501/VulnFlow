@@ -25,8 +25,8 @@ from vulnflow.contracts.remediation_plan import (
 )
 from vulnflow.llm.base import (
     LLMClient,
+    LLMError,
     LLMMessage,
-    LLMProviderError,
     LLMResponse,
     LLMUsage,
 )
@@ -63,7 +63,7 @@ class _FallbackProbeProvider(LLMClient):
         active = model or self.default_model
         self.models_called.append(active)
         if active != ROLE_MODEL_DEFAULTS["nvidia"]["default"]:
-            raise LLMProviderError("Model not found", provider="nvidia", status_code=404)
+            raise LLMError("Nvidia NIM API error (404): Model not found", provider="nvidia", status_code=404)
         return LLMResponse(
             content="ok-fallback",
             model=active,
