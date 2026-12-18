@@ -6,6 +6,7 @@ and writes structured evaluation metrics to evals/results/latest.json.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -14,7 +15,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from unittest.mock import patch
 
 from evals.metrics import ScenarioEvalResult, compute_eval_metrics
@@ -224,7 +225,12 @@ def _run_expiry_scenario(scenario: Dict[str, Any], tmp_path: Path) -> ScenarioEv
     )
 
 
-def _run_workflow_scenario(scenario: Dict[str, Any], tmp_path: Path) -> ScenarioEvalResult:
+def _run_workflow_scenario(
+    scenario: Dict[str, Any],
+    tmp_path: Path,
+    *,
+    enable_llm: bool = False,
+) -> ScenarioEvalResult:
     start = time.perf_counter()
     sid = str(scenario.get("id") or "scenario")
     src_repo = _REPO_ROOT / str(scenario.get("repo", "samples/npm-simple-bump"))
@@ -271,7 +277,17 @@ def _run_workflow_scenario(scenario: Dict[str, Any], tmp_path: Path) -> Scenario
     isolated_audit = AuditLogger(log_dir=str(tmp_path / ".vulnflow" / "audit"))
 
     orig_enable_llm = default_planner_agent.enable_llm
-    default_planner_agent.enable_llm = False
+    orig_enrichment_mode = default_planner_agent.enrichment_mode
+    default_planner_agent.enable_llm = enable_llm
+    if enable_llm and default_planner_agent.client is None:
+        from vulnflow.llm import create_llm_client
+
+        try:
+            default_planner_agent.client = create_llm_client(role="planner")
+        except Exception:  # noqa: BLE001
+            default_planner_agent.enable_llm = False
+    if enable_llm and default_planner_agent.enrichment_mode == "off":
+        default_planner_agent.enrichment_mode = "selective"
 
     def _fake_pr_create(
         branch: str,
@@ -388,6 +404,7 @@ def _run_workflow_scenario(scenario: Dict[str, Any], tmp_path: Path) -> Scenario
         for ctx in reversed(patches):
             ctx.stop()
         default_planner_agent.enable_llm = orig_enable_llm
+        default_planner_agent.enrichment_mode = orig_enrichment_mode
 
     duration = round(time.perf_counter() - start, 4)
 
@@ -495,6 +512,11 @@ def _run_workflow_scenario(scenario: Dict[str, Any], tmp_path: Path) -> Scenario
         float((p.llm_enrichment or {}).get("estimated_cost_usd") or 0.0)
         for p in final_state.plans
         if isinstance(p.llm_enrichment, dict)
+    ) + sum(
+        float((ev.get("llm_usage") or {}).get("estimated_cost_usd") or 0.0)
+        for p in final_state.plans
+        for ev in (p.evidence or [])
+        if isinstance(ev, dict) and isinstance(ev.get("llm_usage"), dict)
     )
 
     passed = all(checks.values()) if checks else True
@@ -525,6 +547,9 @@ def _run_workflow_scenario(scenario: Dict[str, Any], tmp_path: Path) -> Scenario
 def run_all_scenarios(
     scenarios_dir: Path | None = None,
     output_path: Path | None = None,
+    *,
+    enable_llm: bool = False,
+    include_ragas: bool = False,
 ) -> Dict[str, Any]:
     """Run every scenario YAML file and persist the F35 metrics report."""
     s_dir = scenarios_dir or (_EVALS_DIR / "scenarios")
@@ -550,7 +575,7 @@ def run_all_scenarios(
                 if scenario.get("kind") == "expiry":
                     results.append(_run_expiry_scenario(scenario, tmp_path))
                 else:
-                    results.append(_run_workflow_scenario(scenario, tmp_path))
+                    results.append(_run_workflow_scenario(scenario, tmp_path, enable_llm=enable_llm))
     finally:
         for key, prev in old_env.items():
             if prev is None:
@@ -562,17 +587,38 @@ def run_all_scenarios(
     payload: Dict[str, Any] = {
         "generated_at": datetime.now(UTC).isoformat(),
         "source": "evals.run_eval",
+        "llm_mode": "live" if enable_llm else "deterministic",
         **summary,
         "scenarios": [item.to_dict() for item in results],
     }
+
+    if include_ragas:
+        from evals.ragas_eval import evaluate_ragas
+
+        ragas_payload = evaluate_ragas(live=enable_llm)
+        payload["ragas"] = {
+            "pass_rate": ragas_payload["pass_rate"],
+            "scorer_modes": ragas_payload["scorer_modes"],
+            "metrics": ragas_payload["metrics"],
+        }
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
 
 
-def main() -> int:
-    payload = run_all_scenarios()
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Run VulnFlow end-to-end evaluation scenarios.")
+    parser.add_argument("--live-llm", action="store_true", help="Enable live LLM enrichment/refactoring during scenarios.")
+    parser.add_argument("--with-ragas", action="store_true", help="Also execute RAGAS retrieval & grounding evaluation.")
+    parser.add_argument("--output", type=Path, default=None, help="Optional destination JSON path.")
+    args = parser.parse_args(argv)
+
+    payload = run_all_scenarios(
+        output_path=args.output,
+        enable_llm=args.live_llm,
+        include_ragas=args.with_ragas,
+    )
     metrics = payload["metrics"]
     for item in payload["scenarios"]:
         status = "PASS" if item["passed"] else "FAIL"
@@ -582,7 +628,7 @@ def main() -> int:
             print(f"       Failed checks: {failed}")
     print(
         f"\nEvaluated {payload['passed_scenarios']}/{payload['total_scenarios']} scenarios "
-        f"(pass_rate={payload['pass_rate']}%)"
+        f"(pass_rate={payload['pass_rate']}%, mode={payload['llm_mode']})"
     )
     print(
         "Metrics: "
@@ -593,6 +639,15 @@ def main() -> int:
         f"bad_fix_rate={metrics['bad_fix_rate']}% | "
         f"cost_per_finding=${metrics['cost_per_finding_usd']}"
     )
+    if "ragas" in payload:
+        rm = payload["ragas"]["metrics"]
+        print(
+            "RAGAS:   "
+            f"faithfulness={rm['faithfulness']:.3f} | "
+            f"relevancy={rm['answer_relevancy']:.3f} | "
+            f"precision={rm['context_precision']:.3f} | "
+            f"recall={rm['context_recall']:.3f}"
+        )
     return 0 if payload["failed_scenarios"] == 0 else 1
 
 

@@ -1,0 +1,77 @@
+{
+  "generated_at": "2026-12-17T18:35:31.202542+00:00",
+  "source": "evals.ragas_eval",
+  "threshold": 0.8,
+  "scorer_modes": [
+    "deterministic_offline"
+  ],
+  "total_samples": 4,
+  "passed_samples": 4,
+  "failed_samples": 0,
+  "pass_rate": 100.0,
+  "metrics": {
+    "faithfulness": 1.0,
+    "answer_relevancy": 1.0,
+    "context_precision": 1.0,
+    "context_recall": 1.0,
+    "overall_score": 1.0
+  },
+  "samples": [
+    {
+      "sample_id": "ragas-lodash-proto",
+      "package": "npm:lodash",
+      "cve": "CVE-2020-8203",
+      "faithfulness": 1.0,
+      "answer_relevancy": 1.0,
+      "context_precision": 1.0,
+      "context_recall": 1.0,
+      "overall_score": 1.0,
+      "passed": true,
+      "scorer_mode": "deterministic_offline",
+      "retrieved_count": 2,
+      "details": "Deterministic citation, version, and CVE grounding score."
+    },
+    {
+      "sample_id": "ragas-lodash-cmdi",
+      "package": "npm:lodash",
+      "cve": "CVE-2021-23337",
+      "faithfulness": 1.0,
+      "answer_relevancy": 1.0,
+      "context_precision": 1.0,
+      "context_recall": 1.0,
+      "overall_score": 1.0,
+      "passed": true,
+      "scorer_mode": "deterministic_offline",
+      "retrieved_count": 2,
+      "details": "Deterministic citation, version, and CVE grounding score."
+    },
+    {
+      "sample_id": "ragas-moment-traversal",
+      "package": "npm:moment",
+      "cve": "CVE-2022-24785",
+      "faithfulness": 1.0,
+      "answer_relevancy": 1.0,
+      "context_precision": 1.0,
+      "context_recall": 1.0,
+      "overall_score": 1.0,
+      "passed": true,
+      "scorer_mode": "deterministic_offline",
+      "retrieved_count": 1,
+      "details": "Deterministic citation, version, and CVE grounding score."
+    },
+    {
+      "sample_id": "ragas-axios-xsrf",
+      "package": "npm:axios",
+      "cve": "CVE-2023-45857",
+      "faithfulness": 1.0,
+      "answer_relevancy": 1.0,
+      "context_precision": 1.0,
+      "context_recall": 1.0,
+      "overall_score": 1.0,
+      "passed": true,
+      "scorer_mode": "deterministic_offline",
+      "retrieved_count": 1,
+      "details": "Deterministic citation, version, and CVE grounding score."
+    }
+  ]
+}

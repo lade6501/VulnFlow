@@ -94,11 +94,10 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   const [messageErrors, setMessageErrors] = useState<Record<string, string>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [ecosystemFilter, setEcosystemFilter] = useState<string>('all');
+  const [packageSearch, setPackageSearch] = useState('');
   const [approvalPage, setApprovalPage] = useState(1);
   const APPROVAL_PAGE_SIZE = 10;
   const [showGoToTop, setShowGoToTop] = useState(false);
-  const [apiToken, setApiToken] = useState('');
-  const [repoOverride, setRepoOverride] = useState('');
   const [otpEmail, setOtpEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);
@@ -141,11 +140,22 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
     ? 'all'
     : ecosystemFilter;
 
+  const normalizedSearch = packageSearch.trim().toLowerCase();
+
   const filteredPlans = useMemo(
-    () => (activeEcosystem === 'all'
-      ? sortedPlans
-      : sortedPlans.filter((plan) => resolveEcosystem(plan) === activeEcosystem)),
-    [sortedPlans, activeEcosystem],
+    () => sortedPlans.filter((plan) => {
+      if (activeEcosystem !== 'all' && resolveEcosystem(plan) !== activeEcosystem) {
+        return false;
+      }
+      if (!normalizedSearch) return true;
+      return (
+        plan.targetPackage.toLowerCase().includes(normalizedSearch)
+        || plan.id.toLowerCase().includes(normalizedSearch)
+        || plan.repo.toLowerCase().includes(normalizedSearch)
+        || (plan.proposedVersion || '').toLowerCase().includes(normalizedSearch)
+      );
+    }),
+    [sortedPlans, activeEcosystem, normalizedSearch],
   );
 
   const totalApprovalPages = Math.max(1, Math.ceil(filteredPlans.length / APPROVAL_PAGE_SIZE));
@@ -200,7 +210,6 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
       reason: string;
       reviewerGroup: string;
       repoPath?: string;
-      apiToken?: string;
     }) =>
       submitPlanApproval(
         vars.planId,
@@ -209,7 +218,6 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         vars.reason,
         vars.reviewerGroup,
         vars.repoPath,
-        vars.apiToken,
       ),
   });
 
@@ -269,13 +277,12 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         reviewer: authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
         reason,
         reviewerGroup,
-        repoPath: repoOverride.trim() || (plan.repo === 'workspace' ? '.' : plan.repo),
-        apiToken: apiToken.trim(),
+        repoPath: plan.repo === 'workspace' ? '.' : plan.repo,
       });
 
       setMessage({
         text: result.status === 'unauthorized'
-          ? (result.error || 'SSO sign-in or a valid API token is required to record a decision.')
+          ? (result.error || 'SSO sign-in is required to record a decision.')
           : result.status === 'forbidden'
             ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
           : !result.ok
@@ -329,7 +336,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
       {(plans.length > 0 || authSession?.required) && (
         <section className="dashboard-panel panel-body space-y-3" aria-labelledby="reviewer-heading">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="reviewer-heading" className="panel-title">Reviewer identity &amp; settings</h2>
+            <h2 id="reviewer-heading" className="panel-title">Reviewer identity</h2>
             {authSession?.authenticated && authSession.user ? (
               <div className="flex items-center gap-2 text-xs">
                 <span className="status-pill" data-tone="green">
@@ -376,16 +383,23 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
               )
             ) : null}
           </div>
-          <div className="review-controls">
-            <label>
-              Control-plane API token (optional if signed in via SSO)
-              <input type="password" autoComplete="off" value={apiToken} onChange={(event) => setApiToken(event.target.value)} className="field-control" />
-            </label>
-            <label>
-              Server repository path (optional)
-              <input value={repoOverride} onChange={(event) => setRepoOverride(event.target.value)} className="field-control" />
-            </label>
-          </div>
+          {plans.length > 0 && (
+            <div className="review-controls">
+              <label>
+                Search packages
+                <input
+                  type="search"
+                  placeholder="Search by package name, plan ID, or repository (e.g. express, axios)"
+                  value={packageSearch}
+                  onChange={(event) => {
+                    setPackageSearch(event.target.value);
+                    setApprovalPage(1);
+                  }}
+                  className="field-control"
+                />
+              </label>
+            </div>
+          )}
         </section>
       )}
 
@@ -486,6 +500,26 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
               )}
             </div>
           </div>
+
+          {filteredPlans.length === 0 && (
+            <div className="dashboard-panel empty-state">
+              <h3 className="panel-title">No matching approvals</h3>
+              <p className="panel-caption">
+                No pending proposals matched {normalizedSearch ? `"${packageSearch.trim()}"` : 'the selected filter'}.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setPackageSearch('');
+                  setEcosystemFilter('all');
+                  setApprovalPage(1);
+                }}
+                className="dashboard-button mt-3"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
 
           {pagedPlans.map((p, index) => {
             const eco = resolveEcosystem(p);
