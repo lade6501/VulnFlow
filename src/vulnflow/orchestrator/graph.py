@@ -68,6 +68,52 @@ class VulnFlowWorkflow:
             "exception": exception_node,
         }
 
+    def _finish_workflow_trace(
+        self,
+        state: VulnFlowState,
+        outputs: Dict[str, Any],
+        *,
+        status: str,
+        error: Optional[str] = None,
+    ) -> None:
+        """Close the workflow root trace and post automated verification/outcome feedback."""
+        langsmith_tracer.end_workflow_run(
+            state.run_id,
+            outputs=outputs,
+            error=error,
+            status=status,
+        )
+        if not langsmith_tracer.is_enabled():
+            return
+        success_score = (
+            1.0
+            if state.exit_code == 0
+            else (0.5 if state.terminal_status == "pending_approval" else 0.0)
+        )
+        langsmith_tracer.record_feedback(
+            state.run_id,
+            key="workflow_success",
+            score=success_score,
+            value=state.terminal_status,
+            comment=f"exit_code={state.exit_code}",
+        )
+        if state.verification_results:
+            all_verified = all(bool(r.get("verified")) for r in state.verification_results)
+            langsmith_tracer.record_feedback(
+                state.run_id,
+                key="verified",
+                score=1.0 if all_verified else 0.0,
+                value=all_verified,
+            )
+        if state.test_results:
+            all_tests_passed = all(bool(r.get("passed")) for r in state.test_results)
+            langsmith_tracer.record_feedback(
+                state.run_id,
+                key="tests_passed",
+                score=1.0 if all_tests_passed else 0.0,
+                value=all_tests_passed,
+            )
+
     def _run_node(
         self,
         node_name: str,
@@ -79,10 +125,16 @@ class VulnFlowWorkflow:
             raise TimeoutError(
                 f"Workflow run {st.run_id} exceeded timeout of {self.timeout_seconds}s before '{node_name}'"
             )
-        t0 = time.time()
         err_msg: Optional[str] = None
+        out_state = st
+        ls_handle = langsmith_tracer.start_node_span(
+            workflow_run_id=st.run_id,
+            node_name=node_name,
+            inputs={"mode": st.mode, "status": st.terminal_status},
+        )
         try:
             result = self.nodes[node_name](st)
+            out_state = result
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError(
                     f"Workflow run {st.run_id} exceeded timeout of {self.timeout_seconds}s in '{node_name}'"
@@ -92,18 +144,14 @@ class VulnFlowWorkflow:
             err_msg = str(exc)
             raise
         finally:
-            dur_ms = round((time.time() - t0) * 1000.0, 2)
-            langsmith_tracer.record_node_span(
-                workflow_run_id=st.run_id,
-                node_name=node_name,
-                inputs={"mode": st.mode, "status": st.terminal_status},
+            langsmith_tracer.end_node_span(
+                ls_handle,
                 outputs={
-                    "status": st.terminal_status,
-                    "findings": len(st.findings),
-                    "plans": len(st.plans),
-                    "exit_code": st.exit_code,
+                    "status": out_state.terminal_status,
+                    "findings": len(out_state.findings),
+                    "plans": len(out_state.plans),
+                    "exit_code": out_state.exit_code,
                 },
-                duration_ms=dur_ms,
                 error=err_msg,
             )
 
@@ -132,6 +180,16 @@ class VulnFlowWorkflow:
                     "auto_approve": state.auto_approve,
                 },
             )
+
+            if langsmith_tracer.is_enabled():
+                state.append_audit(
+                    "LANGSMITH_TRACE_LINKED",
+                    "orchestrator",
+                    {
+                        "project": langsmith_tracer.project,
+                        "trace_url": langsmith_tracer.get_run_url(state.run_id),
+                    },
+                )
 
             state.append_audit(
                 "RUN_STARTED",
@@ -171,8 +229,8 @@ class VulnFlowWorkflow:
                     state = self._run_node("policy", state, deadline=deadline)
                     if route_after_policy(state) == "exception":
                         state = self._run_node("exception", state, deadline=deadline)
-                        langsmith_tracer.end_workflow_run(
-                            state.run_id,
+                        self._finish_workflow_trace(
+                            state,
                             outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                             status=state.terminal_status,
                         )
@@ -185,8 +243,8 @@ class VulnFlowWorkflow:
                     rec_route = route_after_reconcile(state)
                     if rec_route == "verify":  # Report-only mode
                         state = self._run_node("verify", state, deadline=deadline)
-                        langsmith_tracer.end_workflow_run(
-                            state.run_id,
+                        self._finish_workflow_trace(
+                            state,
                             outputs={
                                 "terminal_status": state.terminal_status,
                                 "exit_code": state.exit_code,
@@ -209,8 +267,8 @@ class VulnFlowWorkflow:
                                 "prs_opened": 0,
                             },
                         )
-                        langsmith_tracer.end_workflow_run(
-                            state.run_id,
+                        self._finish_workflow_trace(
+                            state,
                             outputs={
                                 "terminal_status": state.terminal_status,
                                 "exit_code": state.exit_code,
@@ -224,8 +282,8 @@ class VulnFlowWorkflow:
                 state = self._run_node("approve", state, deadline=deadline)
                 approve_route = route_after_approve(state)
                 if approve_route == "pause":
-                    langsmith_tracer.end_workflow_run(
-                        state.run_id,
+                    self._finish_workflow_trace(
+                        state,
                         outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                         status="PENDING_APPROVAL",
                     )
@@ -245,16 +303,16 @@ class VulnFlowWorkflow:
                                 "prs_opened": len(state.pull_requests),
                             },
                         )
-                    langsmith_tracer.end_workflow_run(
-                        state.run_id,
+                    self._finish_workflow_trace(
+                        state,
                         outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                         status=state.terminal_status,
                     )
                     return state
                 elif approve_route == "exception":
                     state = self._run_node("exception", state, deadline=deadline)
-                    langsmith_tracer.end_workflow_run(
-                        state.run_id,
+                    self._finish_workflow_trace(
+                        state,
                         outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                         status=state.terminal_status,
                     )
@@ -271,8 +329,8 @@ class VulnFlowWorkflow:
                         continue
                     if route != "verify":  # route == "exception"
                         state = self._run_node("exception", state, deadline=deadline)
-                        langsmith_tracer.end_workflow_run(
-                            state.run_id,
+                        self._finish_workflow_trace(
+                            state,
                             outputs={"terminal_status": state.terminal_status, "exit_code": state.exit_code},
                             status=state.terminal_status,
                         )
@@ -312,8 +370,8 @@ class VulnFlowWorkflow:
                 )
 
                 logger.info("VulnFlow run %s completed with status: %s", state.run_id, state.terminal_status)
-                langsmith_tracer.end_workflow_run(
-                    state.run_id,
+                self._finish_workflow_trace(
+                    state,
                     outputs={
                         "terminal_status": state.terminal_status,
                         "exit_code": state.exit_code,
@@ -331,8 +389,8 @@ class VulnFlowWorkflow:
                 state.error = str(exc)
                 state.blocking_reason = f"Execution failed: {exc}"
 
-                langsmith_tracer.end_workflow_run(
-                    state.run_id,
+                self._finish_workflow_trace(
+                    state,
                     outputs={"terminal_status": "error", "exit_code": 1},
                     error=str(exc),
                     status="ERROR",

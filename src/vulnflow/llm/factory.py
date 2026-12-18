@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional, Type, Union
 
 from vulnflow.config import settings
 from vulnflow.llm.base import LLMClient, LLMError, LLMMessage, LLMResponse
+from vulnflow.observability.langsmith_tracer import langsmith_tracer
 from vulnflow.llm.guard import RedactionGuard, default_guard
 from vulnflow.llm.providers.anthropic import AnthropicProvider
 from vulnflow.llm.providers.bedrock import BedrockProvider
@@ -105,6 +107,7 @@ class GuardedRecorderClient(LLMClient):
         inner_client: LLMClient,
         guard: Optional[RedactionGuard] = None,
         recorder: Optional[LLMRecorder] = None,
+        role: str = "default",
     ) -> None:
         super().__init__(
             default_model=inner_client.default_model,
@@ -114,6 +117,7 @@ class GuardedRecorderClient(LLMClient):
         self.inner_client = inner_client
         self.guard = guard
         self.recorder = recorder
+        self.role = role
 
     def get_provider_name(self) -> str:
         return self.inner_client.get_provider_name()
@@ -127,10 +131,18 @@ class GuardedRecorderClient(LLMClient):
         **kwargs: Any,
     ) -> LLMResponse:
         active_model = model or self.default_model
+        used_model = active_model
+        fallback_from: Optional[str] = None
+        t0 = time.monotonic()
 
         # 1. Apply Redaction Guard if enabled
         if self.guard:
             messages = list(self.guard.sanitize_messages(messages))
+
+        trace_messages = [
+            msg.to_dict() if isinstance(msg, LLMMessage) else dict(msg)
+            for msg in messages
+        ]
 
         # 2. Check recorder replay mode
         if self.recorder and self.recorder.mode in ("REPLAY", "AUTO"):
@@ -143,6 +155,22 @@ class GuardedRecorderClient(LLMClient):
                 **kwargs,
             )
             if cached_resp is not None:
+                if langsmith_tracer.is_enabled():
+                    langsmith_tracer.record_llm_span(
+                        provider=self.get_provider_name(),
+                        model=cached_resp.model or active_model,
+                        role=self.role,
+                        messages=trace_messages,
+                        response_content=cached_resp.content,
+                        prompt_tokens=cached_resp.usage.prompt_tokens,
+                        completion_tokens=cached_resp.usage.completion_tokens,
+                        latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        cost_usd=cached_resp.usage.cost_estimate_usd,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        finish_reason=cached_resp.finish_reason,
+                        cached=True,
+                    )
                 return cached_resp
             if self.recorder.mode == "REPLAY":
                 raise FileNotFoundError(
@@ -181,15 +209,61 @@ class GuardedRecorderClient(LLMClient):
                     exc,
                     fallback_model,
                 )
-                response = self.inner_client.complete_with_retry(
-                    messages=messages,
-                    model=fallback_model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    **kwargs,
-                )
+                fallback_from = active_model
+                used_model = fallback_model
+                try:
+                    response = self.inner_client.complete_with_retry(
+                        messages=messages,
+                        model=fallback_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                except LLMError as fallback_exc:
+                    if langsmith_tracer.is_enabled():
+                        langsmith_tracer.record_llm_span(
+                            provider=self.get_provider_name(),
+                            model=used_model,
+                            role=self.role,
+                            messages=trace_messages,
+                            latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            fallback_from=fallback_from,
+                            error=str(fallback_exc),
+                        )
+                    raise
             else:
+                if langsmith_tracer.is_enabled():
+                    langsmith_tracer.record_llm_span(
+                        provider=self.get_provider_name(),
+                        model=active_model,
+                        role=self.role,
+                        messages=trace_messages,
+                        latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        error=str(exc),
+                    )
                 raise
+
+        if langsmith_tracer.is_enabled():
+            langsmith_tracer.record_llm_span(
+                provider=response.provider or self.get_provider_name(),
+                model=response.model or used_model,
+                role=self.role,
+                messages=trace_messages,
+                response_content=response.content,
+                prompt_tokens=response.usage.prompt_tokens,
+                completion_tokens=response.usage.completion_tokens,
+                latency_ms=response.latency_ms or round((time.monotonic() - t0) * 1000.0, 2),
+                cost_usd=response.usage.cost_estimate_usd,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                finish_reason=response.finish_reason,
+                cached=response.cached,
+                fallback_from=fallback_from,
+            )
 
         # 4. Record if recording mode is active
         if self.recorder and self.recorder.mode in ("RECORD", "AUTO"):
@@ -311,8 +385,13 @@ def create_llm_client(
     rec_dir = recorder_dir or settings.llm.recorder_dir
     recorder = LLMRecorder(mode=rec_mode, record_dir=rec_dir) if rec_mode != "LIVE" else None
 
-    if guard or recorder:
-        return GuardedRecorderClient(inner_client=base_client, guard=guard, recorder=recorder)
+    if guard or recorder or langsmith_tracer.is_enabled():
+        return GuardedRecorderClient(
+            inner_client=base_client,
+            guard=guard,
+            recorder=recorder,
+            role=clean_role,
+        )
 
     return base_client
 

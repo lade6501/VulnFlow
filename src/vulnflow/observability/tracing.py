@@ -102,6 +102,13 @@ class TraceManager:
             attributes=safe_attrs,
         )
         self.spans.append(record)
+        langsmith_tracer.record_tool_span(
+            tool_name,
+            inputs=safe_attrs,
+            outputs={"status": status},
+            duration_ms=duration_ms,
+            error=error,
+        )
         return record
 
     def prune_spans(self, retention_days: int = 30) -> int:

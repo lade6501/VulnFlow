@@ -16,6 +16,7 @@ from threading import BoundedSemaphore
 from typing import Any, Dict, List, Optional
 
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.observability.langsmith_tracer import langsmith_tracer
 from vulnflow.orchestrator.graph import run_workflow
 from vulnflow.store.run_store import default_run_store
 from vulnflow.store.supabase_store import SupabaseStore
@@ -98,11 +99,40 @@ def list_runs_paginated(
     }
 
 
+def _extract_run_trace_url(run_id: str, payload: Dict[str, Any] | None = None) -> Optional[str]:
+    """Resolve LangSmith trace URL from persisted run metadata or live tracer config."""
+    if payload:
+        existing = payload.get("trace_url")
+        if isinstance(existing, str) and existing.strip():
+            return existing.strip()
+        snap = payload.get("evidence_snapshot")
+        audit_events = snap.get("audit_events") if isinstance(snap, dict) else None
+        if isinstance(audit_events, list):
+            for ev in reversed(audit_events):
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("event_type") == "LANGSMITH_TRACE_LINKED"
+                    and isinstance(ev.get("payload"), dict)
+                ):
+                    url = ev["payload"].get("trace_url")
+                    if isinstance(url, str) and url.strip():
+                        return url.strip()
+                    proj = ev["payload"].get("project")
+                    if isinstance(proj, str) and proj.strip():
+                        return langsmith_tracer.get_run_url(run_id, project=proj.strip())
+    return langsmith_tracer.get_run_url(run_id) if run_id else None
+
+
 def get_run(run_id: str) -> Optional[Dict[str, Any]]:
     """Return single remediation run details by run ID."""
     if not re.fullmatch(r"RUN-[a-zA-Z0-9-]+", run_id):
         return None
-    return default_run_store.get_run(run_id)
+    data = default_run_store.get_run(run_id)
+    if isinstance(data, dict) and not data.get("trace_url"):
+        trace_url = _extract_run_trace_url(run_id, data)
+        if trace_url is not None:
+            data = {**data, "trace_url": trace_url}
+    return data
 
 
 def get_run_section(
@@ -118,13 +148,18 @@ def get_run_section(
         return None
     if section not in _VALID_RUN_SECTIONS:
         return None
-    return default_run_store.get_run_section(
+    res = default_run_store.get_run_section(
         run_id,
         section,
         offset=max(0, offset),
         limit=min(max(1, limit), 200),
         severity=severity,
     )
+    if isinstance(res, dict) and section == "overview" and not res.get("trace_url"):
+        trace_url = _extract_run_trace_url(run_id, res)
+        if trace_url is not None:
+            res = {**res, "trace_url": trace_url}
+    return res
 
 
 def get_run_report(run_id: str) -> Optional[str]:

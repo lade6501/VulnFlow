@@ -20,6 +20,7 @@ from api.routes.runs import get_run, get_run_report
 from vulnflow.core.sanitization import delimit_untrusted_content, detect_prompt_injection
 from vulnflow.knowledge.vector.retriever import advisory_search
 from vulnflow.llm import LLMClient, LLMError, LLMMessage, RedactionGuard, create_llm_client
+from vulnflow.observability.langsmith_tracer import langsmith_tracer
 from vulnflow.store.run_store import default_run_store
 
 logger = logging.getLogger("vulnflow.api.copilot")
@@ -250,6 +251,12 @@ def ask_workspace_copilot(
         ),
     ]
 
+    ls_handle = langsmith_tracer.start_standalone_run(
+        "vulnflow.copilot",
+        inputs={"question": safe_question, "scope": scope, "run_id": run_id, "plan_id": plan_id},
+        tags=["copilot", scope],
+        metadata={"vulnflow_run_id": run_id, "plan_id": plan_id, "scope": scope},
+    )
     try:
         options = _apply_nvidia_completion_options(llm)
         response = llm.complete_with_retry(
@@ -259,9 +266,14 @@ def ask_workspace_copilot(
             **options,
         )
         usage_info = _record_interactive_usage(response)
+        answer_text = (response.content or "").strip()
+        langsmith_tracer.end_standalone_run(
+            ls_handle,
+            outputs={"answer": answer_text, "model": getattr(response, "model", None)},
+        )
         return {
             "status": "ok",
-            "answer": (response.content or "").strip(),
+            "answer": answer_text,
             "scope": scope,
             "run_id": run_id,
             "citations": citations,
@@ -271,6 +283,7 @@ def ask_workspace_copilot(
             "generated_at": datetime.now(UTC).isoformat(),
         }
     except (LLMError, TimeoutError, OSError, ValueError, TypeError) as exc:
+        langsmith_tracer.end_standalone_run(ls_handle, error=str(exc))
         logger.warning("Workspace copilot answer failed: %s", exc)
         return {
             "status": "unavailable",
