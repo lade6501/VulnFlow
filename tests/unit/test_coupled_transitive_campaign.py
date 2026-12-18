@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from api.routes.approvals import get_approval_queue
+from api.routes.approvals import get_approval_queue, get_approval_summary
 from vulnflow.cli import cmd_approve
 from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
 from vulnflow.contracts.remediation_plan import (
@@ -757,3 +757,76 @@ def test_multi_parent_transitive_creates_coupled_cookie_parser_plan_with_parent_
     assert cp_plan.target_version == "1.4.7"
     assert exp_plan.target_version == "5.3.0"
     assert "from 4.16.0 to 5.3.0" in exp_plan.rationale
+
+
+def test_supabase_approval_summary_annotates_coupled_bundle_for_remote_repo() -> None:
+    """
+    When UI reads /api/approvals/summary backed by Supabase for a remote owner/repo slug,
+    _annotate_coupled_approvals recovers COUPLED_APPROVAL_BUNDLE_DETECTED & findings from the
+    run snapshot so coupledPlanIds, sharedDependencies, and coupledReason populate cleanly.
+    """
+    from unittest.mock import MagicMock
+
+    fake_store = MagicMock()
+    fake_store.config.organization_slug = "demo-org"
+    fake_store.count_pending_runs.return_value = 1
+    fake_store.list_pending_summaries.return_value = [
+        {
+            "plan_id": "PLAN-EXP",
+            "approval_request_id": "req-1",
+            "repository_key": "vishal-lade/test-vulnflow-repo",
+            "run_id": "RUN-supabase-1",
+            "target_package": "npm:express",
+            "current_version": "4.16.0",
+            "target_version": "5.3.0",
+            "action": "bump",
+            "risk_tier": "review",
+            "ecosystem": "npm",
+            "created_at": "2026-12-18T10:00:00Z",
+        },
+        {
+            "plan_id": "PLAN-CP",
+            "approval_request_id": "req-2",
+            "repository_key": "vishal-lade/test-vulnflow-repo",
+            "run_id": "RUN-supabase-1",
+            "target_package": "npm:cookie-parser",
+            "current_version": "1.4.3",
+            "target_version": "1.4.7",
+            "action": "bump",
+            "risk_tier": "review",
+            "ecosystem": "npm",
+            "created_at": "2026-12-18T10:00:00Z",
+        },
+    ]
+
+    run_record = {
+        "run_id": "RUN-supabase-1",
+        "repo_path": "vishal-lade/test-vulnflow-repo",
+        "evidence_snapshot": {
+            "audit_events": [
+                {
+                    "event_type": "COUPLED_APPROVAL_BUNDLE_DETECTED",
+                    "payload": {
+                        "ecosystem": "npm",
+                        "plan_ids": ["PLAN-EXP", "PLAN-CP"],
+                        "packages": ["npm:express", "npm:cookie-parser"],
+                        "shared_dependencies": ["cookie", "cookie-parser"],
+                    },
+                }
+            ]
+        },
+    }
+
+    with (
+        patch("api.routes.approvals.SupabaseStore.from_env", return_value=fake_store),
+        patch("api.routes.approvals.default_run_store.get_run", return_value=run_record),
+    ):
+        summary = get_approval_summary(repo_path="vishal-lade/test-vulnflow-repo")
+
+    by_id = {p.id: p for p in summary.plans}
+    assert by_id["PLAN-EXP"].coupled_plan_ids == ["PLAN-CP"]
+    assert by_id["PLAN-EXP"].coupled_packages == ["npm:cookie-parser"]
+    assert by_id["PLAN-EXP"].shared_dependencies == ["cookie", "cookie-parser"]
+    assert by_id["PLAN-EXP"].coupled_reason is not None
+    assert "npm:cookie-parser" in by_id["PLAN-EXP"].coupled_reason
+    assert by_id["PLAN-CP"].coupled_plan_ids == ["PLAN-EXP"]

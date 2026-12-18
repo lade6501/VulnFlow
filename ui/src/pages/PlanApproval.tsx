@@ -11,6 +11,7 @@ import {
   getSsoLoginUrl,
   logoutSsoSession,
   sendEmailOtp,
+  submitBatchPlanApproval,
   submitPlanApproval,
   verifyEmailOtp,
   type ApprovalQueue,
@@ -174,6 +175,45 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
     })),
   });
 
+  const coupledBundles = useMemo(() => {
+    const seenKeys = new Set<string>();
+    const bundles: Array<{
+      bundleKey: string;
+      planIds: string[];
+      plans: PendingApprovalItem[];
+      repo: string;
+      runId: string | null;
+      packages: string[];
+      sharedDependencies: string[];
+      reason: string;
+    }> = [];
+    const byId = new Map(sortedPlans.map((pl) => [pl.id, pl]));
+    for (const pl of sortedPlans) {
+      const peers = pl.coupledPlanIds ?? [];
+      if (peers.length === 0) continue;
+      const allIds = Array.from(new Set([pl.id, ...peers])).sort();
+      const key = `${pl.repo}::${allIds.join(',')}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const members = allIds.map((id) => byId.get(id)).filter((item): item is PendingApprovalItem => Boolean(item));
+      if (members.length <= 1) continue;
+      const pkgs = members.map((m) => m.targetPackage);
+      bundles.push({
+        bundleKey: key,
+        planIds: allIds,
+        plans: members,
+        repo: pl.repo,
+        runId: pl.runId ?? null,
+        packages: pkgs,
+        sharedDependencies: pl.sharedDependencies ?? [],
+        reason:
+          pl.coupledReason
+          || `Shares transitive or lockfile edges across ${pkgs.join(', ')}. Approve together so shared pins resolve atomically.`,
+      });
+    }
+    return bundles;
+  }, [sortedPlans]);
+
   const allExpanded = pagedPlans.length > 0 && pagedPlans.every((plan) => Boolean(expandedIds[plan.id]));
 
   const toggleExpand = (plan: PendingApprovalItem) => {
@@ -252,6 +292,104 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   const handleLogout = async () => {
     await logoutSsoSession();
     await loadSession();
+  };
+
+  const batchDecisionMutation = useMutation({
+    mutationFn: (vars: {
+      planIds: string[];
+      approved: boolean;
+      reviewer: string;
+      reason: string;
+      reviewerGroup: string;
+      repoPath?: string;
+      runId?: string | null;
+    }) =>
+      submitBatchPlanApproval(
+        vars.planIds,
+        vars.approved,
+        vars.reviewer,
+        vars.reason,
+        vars.reviewerGroup,
+        vars.repoPath,
+        vars.runId,
+      ),
+  });
+
+  const handleBatchDecision = async (
+    bundleKey: string,
+    planIds: string[],
+    repo: string,
+    runId: string | null | undefined,
+    approved: boolean,
+    fallbackPlan?: PendingApprovalItem,
+  ) => {
+    const rawMsg = (
+      decisionMessages[bundleKey]
+      || (fallbackPlan ? decisionMessages[fallbackPlan.id] : '')
+      || ''
+    ).trim();
+    if (!rawMsg) {
+      if (fallbackPlan) {
+        setExpandedIds((prev) => ({ ...prev, [fallbackPlan.id]: true }));
+        setMessageErrors((prev) => ({
+          ...prev,
+          [fallbackPlan.id]: `Please enter a ${approved ? 'approval' : 'rejection'} message before submitting the bundle.`,
+        }));
+      }
+      setMessageErrors((prev) => ({
+        ...prev,
+        [bundleKey]: `Please enter a ${approved ? 'approval' : 'rejection'} message before submitting the bundle.`,
+      }));
+      return;
+    }
+
+    const rep = fallbackPlan ?? sortedPlans.find((pl) => planIds.includes(pl.id));
+    const outstandingGroups = (rep?.requiredGroups || ['security']).filter(
+      (group) => !(rep?.satisfiedGroups || []).includes(group),
+    );
+    const reviewerGroup = (rep ? selectedGroups[rep.id] : undefined) || outstandingGroups[0] || 'security';
+    setSubmittingId(bundleKey);
+    try {
+      const result = await batchDecisionMutation.mutateAsync({
+        planIds,
+        approved,
+        reviewer: authSession?.user?.email || import.meta.env?.VITE_REVIEWER_ID || 'security-lead@corp.internal',
+        reason: rawMsg,
+        reviewerGroup,
+        repoPath: repo === 'workspace' ? '.' : repo,
+        runId: runId ?? undefined,
+      });
+
+      setMessage({
+        text: result.status === 'unauthorized'
+          ? (result.error || 'SSO sign-in is required to record a decision.')
+          : result.status === 'forbidden'
+            ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
+            : !result.ok
+              ? (result.error || `Bundle decision for ${planIds.length} plans could not be recorded.`)
+              : approved
+                ? `Coupled bundle (${planIds.length} plans) approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`
+                : `Coupled bundle (${planIds.length} plans) rejected.`,
+        type: result.ok ? 'success' : 'danger',
+      });
+      if (result.ok) {
+        setDecisionMessages((prev) => {
+          const next = { ...prev };
+          delete next[bundleKey];
+          for (const pid of planIds) delete next[pid];
+          return next;
+        });
+        setMessageErrors((prev) => {
+          const next = { ...prev };
+          delete next[bundleKey];
+          for (const pid of planIds) delete next[pid];
+          return next;
+        });
+        await onDecisionRecorded();
+      }
+    } finally {
+      setSubmittingId(null);
+    }
   };
 
   const handleDecision = async (plan: PendingApprovalItem, approved: boolean) => {
@@ -501,6 +639,101 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
             </div>
           </div>
 
+          {coupledBundles.length > 0 && (
+            <div className="space-y-3" aria-label="Coupled dependency bundles">
+              {coupledBundles.map((bundle) => {
+                const bundleMsg = decisionMessages[bundle.bundleKey] || '';
+                const bundleErr = messageErrors[bundle.bundleKey];
+                const isBundleSubmitting = submittingId === bundle.bundleKey;
+                return (
+                  <article key={bundle.bundleKey} className="dashboard-panel panel-body space-y-3 border-l-4 border-l-amber-500">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="status-pill" data-tone="amber">
+                            Coupled Bundle · {bundle.plans.length} plans
+                          </span>
+                          <h3 className="panel-title font-mono wrap-anywhere">
+                            {bundle.packages.join(', ')}
+                          </h3>
+                        </div>
+                        <p className="panel-caption">{bundle.reason}</p>
+                        <p className="panel-caption font-mono text-[11px] wrap-anywhere">
+                          {bundle.repo} · Plan IDs: {bundle.planIds.join(', ')}
+                          {bundle.sharedDependencies.length > 0
+                            ? ` · Shared deps: ${bundle.sharedDependencies.join(', ')}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
+                      <div className="flex-1 space-y-1">
+                        <label htmlFor={`bundle-msg-${bundle.bundleKey}`} className="block text-xs font-semibold">
+                          Bundle approval or rejection message <span className="text-rose-700" aria-hidden="true">*</span>
+                        </label>
+                        <input
+                          id={`bundle-msg-${bundle.bundleKey}`}
+                          type="text"
+                          placeholder={`Approve ${bundle.plans.length} coupled updates together...`}
+                          value={bundleMsg}
+                          onChange={(event) => {
+                            const nextVal = event.target.value;
+                            setDecisionMessages((prev) => ({ ...prev, [bundle.bundleKey]: nextVal }));
+                            if (nextVal.trim() && bundleErr) {
+                              setMessageErrors((prev) => {
+                                const next = { ...prev };
+                                delete next[bundle.bundleKey];
+                                return next;
+                              });
+                            }
+                          }}
+                          className={`field-control ${bundleErr ? 'border-rose-500' : ''}`}
+                        />
+                        {bundleErr && (
+                          <p role="alert" className="text-xs font-medium text-rose-700">{bundleErr}</p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBundleSubmitting}
+                          onClick={() => void handleBatchDecision(
+                            bundle.bundleKey,
+                            bundle.planIds,
+                            bundle.repo,
+                            bundle.runId,
+                            false,
+                          )}
+                          className="dashboard-button text-rose-800"
+                        >
+                          Reject bundle
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBundleSubmitting}
+                          onClick={() => void handleBatchDecision(
+                            bundle.bundleKey,
+                            bundle.planIds,
+                            bundle.repo,
+                            bundle.runId,
+                            true,
+                          )}
+                          className="dashboard-button dashboard-button-primary"
+                        >
+                          <IconCheck className="size-4" />{' '}
+                          {isBundleSubmitting
+                            ? 'Submitting bundle…'
+                            : `Authorize bundle (${bundle.plans.length}) & resume`}
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
           {filteredPlans.length === 0 && (
             <div className="dashboard-panel empty-state">
               <h3 className="panel-title">No matching approvals</h3>
@@ -713,18 +946,43 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                         >
                           Reject proposal
                         </button>
+                        {coupledPlanIds.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={submittingId === `${p.repo}::bundle-${p.id}`}
+                            onClick={() => {
+                              const bundleIds = Array.from(new Set([p.id, ...coupledPlanIds])).sort();
+                              void handleBatchDecision(
+                                `${p.repo}::bundle-${p.id}`,
+                                bundleIds,
+                                p.repo,
+                                p.runId ?? null,
+                                true,
+                                p,
+                              );
+                            }}
+                            className="dashboard-button dashboard-button-primary"
+                          >
+                            <IconCheck className="size-4" />{' '}
+                            {submittingId === `${p.repo}::bundle-${p.id}`
+                              ? 'Submitting bundle…'
+                              : `Authorize coupled bundle (${coupledPlanIds.length + 1}) & resume`}
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={submittingId === p.id}
                           onClick={() => void handleDecision(p, true)}
-                          className="dashboard-button dashboard-button-primary"
+                          className={coupledPlanIds.length > 0 ? 'dashboard-button' : 'dashboard-button dashboard-button-primary'}
                         >
                           <IconCheck className="size-4" />{' '}
                           {submittingId === p.id
                             ? 'Submitting…'
                             : p.action === 'EXCEPTION'
                               ? 'Acknowledge exception'
-                              : 'Authorize & resume'}
+                              : coupledPlanIds.length > 0
+                                ? 'Authorize single & resume'
+                                : 'Authorize & resume'}
                         </button>
                       </div>
                     </div>

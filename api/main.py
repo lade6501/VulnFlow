@@ -28,6 +28,7 @@ from api.routes.approvals import (
     get_approval_summary,
     render_email_action_confirmation_html,
     submit_approval,
+    submit_batch_approval,
     validate_approval_repo_target,
 )
 from api.routes.auth import (
@@ -72,6 +73,7 @@ from api.security import (
 from vulnflow.contracts.approval import (
     ApprovalDecisionRequest,
     ApprovalDecisionResponse,
+    BatchApprovalDecisionRequest,
     PendingApprovalDetailResponse,
     PendingApprovalListResponse,
     PendingApprovalSummaryListResponse,
@@ -415,6 +417,35 @@ try:
         if "application/json" in req_headers.get("accept", "").lower() or "application/json" in ctype:
             return JSONResponse(content=data, status_code=status_code)
         return HTMLResponse(content=html_body, status_code=status_code)
+
+    @app.post("/api/approvals/batch")
+    def api_batch_approval(
+        body: BatchApprovalDecisionRequest, request: Request
+    ) -> dict[str, Any]:
+        try:
+            repo_path = validate_approval_repo_target(body.repo_path)
+        except ApiSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        req_headers = {key.lower(): value for key, value in request.headers.items()}
+        auth_status, effective_reviewer, auth_err = authorize_api_approval_actor(
+            headers=req_headers,
+            reviewer_group=body.reviewer_group,
+            repo_path=repo_path,
+            requested_reviewer=body.reviewer,
+            api_token_authorized=mutation_authorized(req_headers),
+        )
+        if auth_status != 200:
+            raise HTTPException(status_code=auth_status, detail=auth_err)
+        return submit_batch_approval(
+            plan_ids=body.plan_ids,
+            approved=body.approved,
+            reviewer=effective_reviewer,
+            reviewer_group=body.reviewer_group,
+            reason=body.reason,
+            repo_path=repo_path,
+            run_id=body.run_id,
+            resume=body.resume,
+        )
 
     @app.post("/api/approvals/{plan_id}", response_model=ApprovalDecisionResponse)
     def api_approval(
