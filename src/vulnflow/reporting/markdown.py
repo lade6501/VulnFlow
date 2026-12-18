@@ -61,6 +61,18 @@ def _approval_lines(snapshot: RunReport) -> list[str]:
             f"```bash\nvulnflow approve --all --resume --repo {escape_code_span(snapshot.header.repository_name)}\n```",
             "",
         ])
+        coupled_groups = [
+            group
+            for group in snapshot.approval_groups
+            if group.group_type == "coupled_dependency_bundle" and group.cli_command
+        ]
+        if coupled_groups:
+            lines.extend(["**Coupled dependency bundle command(s)**", ""])
+            for group in coupled_groups:
+                if group.description:
+                    lines.extend([f"- {escape_markdown(group.description)}", ""])
+                lines.append(f"```bash\n{group.cli_command}\n```")
+            lines.append("")
 
     other_actions = [
         action for action in snapshot.action_required if action.action_type != "approve_remediation"

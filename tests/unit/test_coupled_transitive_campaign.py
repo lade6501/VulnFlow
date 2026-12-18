@@ -1,0 +1,543 @@
+"""
+tests/unit/test_coupled_transitive_campaign.py
+Validates automatic coalescing of coupled dependency plans onto one shared campaign branch
+and diagnostic hints when an unapproved direct dependency pins an unresolved transitive CVE.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+from api.routes.approvals import get_approval_queue
+from vulnflow.cli import cmd_approve
+from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
+from vulnflow.contracts.remediation_plan import (
+    PolicyResult,
+    RemediationAction,
+    RemediationPlan,
+    RiskTier,
+)
+from vulnflow.contracts.state import VulnFlowState
+from vulnflow.orchestrator.nodes import fix_node as orchestrator_fix_node
+from vulnflow.orchestrator.nodes import verify_node as orchestrator_verify_node
+from vulnflow.reporting.builder import build_run_report
+from vulnflow.reporting.markdown import generate_markdown_report
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "VulnFlow Bot"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "bot@vulnflow.dev"], cwd=str(repo_dir), check=True, capture_output=True)
+
+
+def test_fix_node_coalesces_coupled_plans_even_without_campaign_batching(tmp_path: Path) -> None:
+    """
+    When express and body-parser share lockfile/transitive edges (even with prior separate
+    branch_names and campaign_batching=False), fix_node coalesces them onto one campaign branch
+    while keeping unrelated plans (lodash) isolated.
+    """
+    _init_git_repo(tmp_path)
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "coupled-demo",
+                "version": "1.0.0",
+                "dependencies": {
+                    "express": "4.16.0",
+                    "body-parser": "1.18.2",
+                    "lodash": "4.17.15",
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "coupled-demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/express": {
+                        "version": "4.16.0",
+                        "dependencies": {"body-parser": "1.18.2", "qs": "6.5.1"},
+                    },
+                    "node_modules/body-parser": {
+                        "version": "1.18.2",
+                        "dependencies": {"qs": "6.5.1"},
+                    },
+                    "node_modules/lodash": {"version": "4.17.15"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    f_qs = Finding(
+        id="FND-QS",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo="coupled-demo",
+        package="npm:qs",
+        version="6.5.1",
+        severity=SeverityLevel.HIGH,
+        cve=["CVE-2024-99999"],
+        location=LocationInfo(file_path="package-lock.json", dependency_path=["express", "qs"]),
+    )
+    p_express = RemediationPlan(
+        id="PLAN-EXPRESS",
+        finding_ids=["FND-QS"],
+        root_cause_id="PKG-npm:express",
+        action=RemediationAction.BUMP,
+        target_package="npm:express",
+        target_version="5.0.0",
+        risk_tier=RiskTier.REVIEW,
+        policy_result=PolicyResult(status="approved"),
+        branch_name="vulnflow/fix-npm-express-old",
+        rationale="Bump express.",
+    )
+    p_body = RemediationPlan(
+        id="PLAN-BODYPARSER",
+        finding_ids=["FND-BODY"],
+        root_cause_id="PKG-npm:body-parser",
+        action=RemediationAction.BUMP,
+        target_package="npm:body-parser",
+        target_version="2.4.0",
+        risk_tier=RiskTier.REVIEW,
+        policy_result=PolicyResult(status="approved"),
+        branch_name="vulnflow/fix-npm-body-parser-old",
+        rationale="Bump body-parser.",
+    )
+    p_lodash = RemediationPlan(
+        id="PLAN-LODASH",
+        finding_ids=["FND-LODASH"],
+        root_cause_id="PKG-npm:lodash",
+        action=RemediationAction.BUMP,
+        target_package="npm:lodash",
+        target_version="4.17.21",
+        risk_tier=RiskTier.AUTO,
+        policy_result=PolicyResult(status="approved"),
+        rationale="Bump lodash.",
+    )
+
+    state = VulnFlowState(
+        run_id="run-coupled-01",
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        findings=[f_qs],
+        approved_plans=[p_express, p_body, p_lodash],
+    )
+
+    with patch("vulnflow.orchestrator.nodes.build_server.npm_update_lock", return_value={"status": "unchanged"}):
+        out = orchestrator_fix_node(state)
+
+    campaign_branches = [b for b in out.created_branches if b.startswith("vulnflow/campaign-")]
+    isolated_branches = [b for b in out.created_branches if b.startswith("vulnflow/fix-")]
+    assert len(campaign_branches) == 1
+    assert len(isolated_branches) == 1
+    assert "lodash" in isolated_branches[0]
+
+    campaign_branch = campaign_branches[0]
+    express_patch = next(p for p in out.patches if p["plan_id"] == "PLAN-EXPRESS")
+    body_patch = next(p for p in out.patches if p["plan_id"] == "PLAN-BODYPARSER")
+    lodash_patch = next(p for p in out.patches if p["plan_id"] == "PLAN-LODASH")
+    assert express_patch["branch"] == campaign_branch
+    assert body_patch["branch"] == campaign_branch
+    assert express_patch["is_campaign"] is True
+    assert body_patch["is_campaign"] is True
+    assert lodash_patch["branch"] == isolated_branches[0]
+    assert lodash_patch["is_campaign"] is False
+
+    # Verify both express and body-parser were bumped in package.json on the campaign branch
+    pkg_json_on_campaign = subprocess.check_output(
+        ["git", "show", f"{campaign_branch}:package.json"],
+        cwd=str(tmp_path),
+        text=True,
+    )
+    parsed_pkg = json.loads(pkg_json_on_campaign)
+    assert parsed_pkg["dependencies"]["express"] == "5.0.0"
+    assert parsed_pkg["dependencies"]["body-parser"] == "2.4.0"
+    assert parsed_pkg["dependencies"]["lodash"] == "4.17.15"
+
+    coalesce_audits = [e for e in out.audit_events if e["event_type"] == "COUPLED_PLANS_COALESCED"]
+    assert len(coalesce_audits) == 1
+    assert set(coalesce_audits[0]["payload"]["plan_ids"]) == {"PLAN-EXPRESS", "PLAN-BODYPARSER"}
+
+
+def test_verify_node_identifies_holding_unapproved_direct_dependency(tmp_path: Path) -> None:
+    """When a transitive finding remains because an unapproved parent pins it, verify_node reports it."""
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "cookie-hold",
+                "version": "1.0.0",
+                "dependencies": {"express": "5.3.0", "cookie-parser": "1.4.3"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "cookie-hold",
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/cookie-parser": {
+                        "version": "1.4.3",
+                        "dependencies": {"cookie": "0.3.1"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    f_cookie = Finding(
+        id="FND-COOKIE",
+        type=FindingType.VULN,
+        scanner="trivy",
+        repo="cookie-hold",
+        package="npm:cookie",
+        version="0.3.1",
+        severity=SeverityLevel.MEDIUM,
+        cve=["CVE-2024-47764"],
+        location=LocationInfo(file_path="package-lock.json", dependency_path=["express", "cookie"]),
+    )
+    p_express = RemediationPlan(
+        id="PLAN-EXPRESS",
+        finding_ids=["FND-COOKIE"],
+        root_cause_id="PKG-npm:express",
+        action=RemediationAction.BUMP,
+        target_package="npm:express",
+        target_version="5.3.0",
+        risk_tier=RiskTier.REVIEW,
+        policy_result=PolicyResult(status="approved"),
+    )
+    branch = "vulnflow/fix-npm-express"
+    state = VulnFlowState(
+        run_id="run-cookie-hold",
+        repo_path=str(tmp_path),
+        mode="pr",
+        ecosystem="npm",
+        findings=[f_cookie],
+        plans=[p_express],
+        approved_plans=[p_express],
+        patches=[{"plan_id": p_express.id, "branch": branch, "file": "package.json"}],
+        test_results=[{"branch": branch, "passed": True, "build_clean": True, "revision": "rev1"}],
+        max_retries=0,
+    )
+
+    rescan_payload = {
+        "executed": True,
+        "complete": True,
+        "revision": "rev1",
+        "findings": [{"id": "FND-COOKIE", "package": "npm:cookie", "version": "0.3.1"}],
+        "dependencies": [{"package": "npm:express", "version": "5.3.0", "ecosystem": "npm"}],
+    }
+    with (
+        patch("vulnflow.agents.verifier.scan_server.scan_verify", return_value=rescan_payload),
+        patch("vulnflow.agents.verifier.policy_check", return_value={"status": "approved"}),
+    ):
+        out = orchestrator_verify_node(state)
+
+    ver = out.verification_results[0]
+    assert ver["verified"] is False
+    assert ver["holding_direct_dependencies"] == ["cookie-parser"]
+    assert "cookie-parser" in ver["details"]
+
+
+def test_reporting_surfaces_coupled_dependency_bundle_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    """
+    When express, body-parser, and cookie-parser share lockfile edges while lodash is independent,
+    build_run_report groups the 3 coupled plans into one coupled_dependency_bundle with a single
+    batch CLI command and keeps total pending count exact.
+    """
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "coupled-report",
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/express": {
+                        "version": "4.16.0",
+                        "dependencies": {"body-parser": "1.18.2", "cookie-parser": "1.4.4", "qs": "6.5.1"},
+                    },
+                    "node_modules/body-parser": {
+                        "version": "1.18.2",
+                        "dependencies": {"qs": "6.5.1"},
+                    },
+                    "node_modules/cookie-parser": {
+                        "version": "1.4.4",
+                        "dependencies": {"cookie": "0.3.1"},
+                    },
+                    "node_modules/qs": {"version": "6.5.1"},
+                    "node_modules/cookie": {"version": "0.3.1"},
+                    "node_modules/lodash": {"version": "4.17.15"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    findings = [
+        Finding(
+            id="FND-EXP",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo=str(tmp_path),
+            package="npm:express",
+            version="4.16.0",
+            cve=["CVE-2024-29041"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="package.json"),
+        ),
+        Finding(
+            id="FND-BP",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo=str(tmp_path),
+            package="npm:body-parser",
+            version="1.18.2",
+            cve=["CVE-2024-45590"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="package.json"),
+        ),
+        Finding(
+            id="FND-CP",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo=str(tmp_path),
+            package="npm:cookie-parser",
+            version="1.4.4",
+            cve=["CVE-2024-47764"],
+            severity=SeverityLevel.MEDIUM,
+            location=LocationInfo(file_path="package.json"),
+        ),
+        Finding(
+            id="FND-LOD",
+            type=FindingType.VULN,
+            scanner="trivy",
+            repo=str(tmp_path),
+            package="npm:lodash",
+            version="4.17.15",
+            cve=["CVE-2020-8203"],
+            severity=SeverityLevel.HIGH,
+            location=LocationInfo(file_path="package.json"),
+        ),
+    ]
+    plans = [
+        RemediationPlan(
+            id="PLAN-EXP",
+            root_cause_id="PKG-npm:express",
+            finding_ids=["FND-EXP"],
+            action=RemediationAction.BUMP,
+            target_package="npm:express",
+            target_version="5.3.0",
+            risk_tier=RiskTier.REVIEW,
+            requires_approval=True,
+            policy_result=PolicyResult(status="pending_approval"),
+        ),
+        RemediationPlan(
+            id="PLAN-BP",
+            root_cause_id="PKG-npm:body-parser",
+            finding_ids=["FND-BP"],
+            action=RemediationAction.BUMP,
+            target_package="npm:body-parser",
+            target_version="2.2.2",
+            risk_tier=RiskTier.REVIEW,
+            requires_approval=True,
+            policy_result=PolicyResult(status="pending_approval"),
+        ),
+        RemediationPlan(
+            id="PLAN-CP",
+            root_cause_id="PKG-npm:cookie-parser",
+            finding_ids=["FND-CP"],
+            action=RemediationAction.BUMP,
+            target_package="npm:cookie-parser",
+            target_version="1.4.7",
+            risk_tier=RiskTier.REVIEW,
+            requires_approval=True,
+            policy_result=PolicyResult(status="pending_approval"),
+        ),
+        RemediationPlan(
+            id="PLAN-LOD",
+            root_cause_id="PKG-npm:lodash",
+            finding_ids=["FND-LOD"],
+            action=RemediationAction.BUMP,
+            target_package="npm:lodash",
+            target_version="4.17.21",
+            risk_tier=RiskTier.REVIEW,
+            requires_approval=True,
+            policy_result=PolicyResult(status="pending_approval"),
+        ),
+    ]
+
+    state = VulnFlowState(
+        run_id="run-coupled-groups",
+        repo_path=str(tmp_path),
+        mode="pr",
+        ecosystem="npm",
+        findings=findings,
+        plans=plans,
+        pending_approval_plans=plans,
+        terminal_status="pending_approval",
+        exit_code=10,
+    )
+
+    report = build_run_report(state)
+    coupled = [g for g in report.approval_groups if g.group_type == "coupled_dependency_bundle"]
+    assert len(coupled) == 1
+    assert coupled[0].plan_ids == ("PLAN-EXP", "PLAN-BP", "PLAN-CP")
+    assert coupled[0].plans_count == 3
+    assert "PLAN-EXP,PLAN-BP,PLAN-CP" in coupled[0].cli_command
+    assert "qs" in coupled[0].description or "cookie" in coupled[0].description
+
+    # Uncoupled lodash remains in standard unapproved group and total pending sum stays exact (3 + 1 = 4)
+    assert sum(g.plans_count for g in report.approval_groups) == 4
+    assert any(d.category == "coupled_dependencies" for d in report.strategic_decisions)
+
+    md = generate_markdown_report(report)
+    assert "Coupled dependency bundle command(s)" in md
+    assert "vulnflow approve --plan-id PLAN-EXP,PLAN-BP,PLAN-CP" in md
+
+
+def test_cmd_approve_handles_comma_separated_coupled_bundle_ids() -> None:
+    recorded: list[str] = []
+
+    def _fake_record(**kwargs: object) -> bool:
+        recorded.append(str(kwargs["plan_id"]))
+        return True
+
+    args = argparse.Namespace(
+        plan_id="PLAN-EXP,PLAN-BP,PLAN-CP",
+        all=False,
+        reject=False,
+        reviewer="sec-lead",
+        reviewer_group="security",
+        reason="Approve coupled express bundle",
+        repo=".",
+        resume=False,
+    )
+    with patch("vulnflow.orchestrator.approval.global_approval_gate.record_decision", side_effect=_fake_record):
+        rc = cmd_approve(args)
+
+    assert rc == 0
+    assert recorded == ["PLAN-EXP", "PLAN-BP", "PLAN-CP"]
+
+
+def test_approval_queue_annotates_coupled_peer_plan_ids(tmp_path: Path) -> None:
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "queue-coupled",
+                "lockfileVersion": 3,
+                "packages": {
+                    "node_modules/express": {
+                        "version": "4.16.0",
+                        "dependencies": {"body-parser": "1.18.2", "qs": "6.5.1"},
+                    },
+                    "node_modules/body-parser": {
+                        "version": "1.18.2",
+                        "dependencies": {"qs": "6.5.1"},
+                    },
+                    "node_modules/lodash": {"version": "4.17.15"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    vdir = tmp_path / ".vulnflow"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "pending_state.json").write_text(
+        json.dumps(
+            {
+                "repo_path": str(tmp_path),
+                "ecosystem": "npm",
+                "findings": [
+                    {
+                        "id": "FND-EXP",
+                        "type": "dependency",
+                        "package": "npm:express",
+                        "version": "4.16.0",
+                        "severity": "high",
+                    },
+                    {
+                        "id": "FND-BP",
+                        "type": "dependency",
+                        "package": "npm:body-parser",
+                        "version": "1.18.2",
+                        "severity": "high",
+                    },
+                    {
+                        "id": "FND-LOD",
+                        "type": "dependency",
+                        "package": "npm:lodash",
+                        "version": "4.17.15",
+                        "severity": "high",
+                    },
+                ],
+                "pending_approval_plans": [
+                    {
+                        "id": "PLAN-EXP",
+                        "root_cause_id": "PKG-npm:express",
+                        "finding_ids": ["FND-EXP"],
+                        "action": "bump",
+                        "target_package": "npm:express",
+                        "target_version": "5.3.0",
+                        "risk_tier": "review",
+                    },
+                    {
+                        "id": "PLAN-BP",
+                        "root_cause_id": "PKG-npm:body-parser",
+                        "finding_ids": ["FND-BP"],
+                        "action": "bump",
+                        "target_package": "npm:body-parser",
+                        "target_version": "2.2.2",
+                        "risk_tier": "review",
+                    },
+                    {
+                        "id": "PLAN-LOD",
+                        "root_cause_id": "PKG-npm:lodash",
+                        "finding_ids": ["FND-LOD"],
+                        "action": "bump",
+                        "target_package": "npm:lodash",
+                        "target_version": "4.17.21",
+                        "risk_tier": "review",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with (
+        patch("api.routes.approvals.SupabaseStore.from_env", return_value=None),
+        patch("api.routes.approvals.default_run_store.list_runs", return_value=[]),
+        patch("api.routes.approvals._is_pending_locally", return_value=True),
+        patch("api.routes.approvals.validate_repo_path", return_value=str(tmp_path)),
+    ):
+        queue = get_approval_queue(repo_path=str(tmp_path))
+
+    by_id = {p.id: p for p in queue.plans}
+    assert by_id["PLAN-EXP"].coupled_plan_ids == ["PLAN-BP"]
+    assert by_id["PLAN-EXP"].coupled_packages == ["npm:body-parser"]
+    assert "body-parser" in by_id["PLAN-EXP"].shared_dependencies
+    assert by_id["PLAN-EXP"].coupled_reason is not None
+    assert "npm:body-parser" in by_id["PLAN-EXP"].coupled_reason
+    assert by_id["PLAN-BP"].coupled_plan_ids == ["PLAN-EXP"]
+    assert by_id["PLAN-BP"].coupled_packages == ["npm:express"]
+    assert by_id["PLAN-BP"].coupled_reason is not None
+    dumped = by_id["PLAN-EXP"].model_dump(mode="json", by_alias=True)
+    assert "sharedDependencies" in dumped and dumped["coupledReason"]
+    assert by_id["PLAN-LOD"].coupled_plan_ids == []
+    assert by_id["PLAN-LOD"].shared_dependencies == []
+    assert by_id["PLAN-LOD"].coupled_reason is None

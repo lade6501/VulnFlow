@@ -53,6 +53,7 @@ from vulnflow.contracts.report import (
     VerificationResult,
 )
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.core.coupling import coupled_cluster_details
 
 _SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -1435,16 +1436,59 @@ def _build_approval_groups(state: VulnFlowState) -> tuple[ApprovalGroup, ...]:
             )
         )
 
+    # Group 1.5: Coupled transitive/lockfile dependency bundles
+    non_secret_pending = [
+        p
+        for p in pending
+        if "secret" not in str(p.root_cause_id).lower()
+        and "secret" not in str(p.target_package).lower()
+    ]
+    coupled_plan_ids: set[str] = set()
+    coupled_clusters = coupled_cluster_details(
+        non_secret_pending,
+        list(state.deduped_findings or state.findings),
+        repo,
+        default_ecosystem=state.ecosystem,
+    )
+    for detail in coupled_clusters:
+        cluster_plans = detail["plans"]
+        cluster_ids = tuple(p.id for p in cluster_plans)
+        coupled_plan_ids.update(cluster_ids)
+        pkg_labels = [p.target_package or p.root_cause_id for p in cluster_plans]
+        pkg_preview = ", ".join(pkg_labels[:3]) + (
+            f" +{len(pkg_labels) - 3} more" if len(pkg_labels) > 3 else ""
+        )
+        shared = detail.get("shared_dependencies") or []
+        shared_note = f" Shared dependencies: {', '.join(shared[:6])}." if shared else ""
+        groups.append(
+            ApprovalGroup(
+                group_type="coupled_dependency_bundle",
+                title=f"Coupled Dependency Bundle ({pkg_preview})",
+                description=(
+                    "These dependency updates share transitive vulnerabilities or lockfile parent-child edges "
+                    "and must be approved and remediated together in one coordinated campaign branch."
+                    f"{shared_note}"
+                ),
+                plans_count=len(cluster_plans),
+                plan_ids=cluster_ids,
+                target_packages=tuple(sorted(dict.fromkeys(pkg_labels))),
+                cves_count=sum(len(p.finding_ids) for p in cluster_plans),
+                risk_tier="review",
+                recommended_action=(
+                    "Approve all coupled plans together so transitive dependencies resolve atomically."
+                ),
+                cli_command=f"vulnflow approve --plan-id {','.join(cluster_ids)} --resume --repo {repo}",
+                requires_human_review=True,
+            )
+        )
+
     # Group 2: Breaking major updates vs Group 3: Standard unapproved updates
     breaking_plans = []
     standard_plans = []
     findings_by_id = {f.id: f for f in (state.deduped_findings or state.findings)}
 
-    for p in pending:
-        if (
-            "secret" in str(p.root_cause_id).lower()
-            or "secret" in str(p.target_package).lower()
-        ):
+    for p in non_secret_pending:
+        if p.id in coupled_plan_ids:
             continue
         cur_v = "0.0.0"
         for fid in p.finding_ids:
@@ -1821,6 +1865,34 @@ def _build_strategic_decisions(
                 evidence_summary="PolicyEngine evaluation rules and risk tiering criteria.",
                 packages_affected=policy_group.target_packages,
                 count=policy_group.plans_count,
+            )
+        )
+
+    # 3b. Coupled Transitive Dependency Bundles
+    coupled_groups = [
+        g for g in approval_groups if g.group_type == "coupled_dependency_bundle"
+    ]
+    for c_group in coupled_groups:
+        decisions.append(
+            StrategicDecision(
+                category="coupled_dependencies",
+                title=f"{c_group.title} ({c_group.plans_count} plans)",
+                finding=c_group.description,
+                impact=(
+                    "Approving or upgrading only one package in this bundle can leave sibling manifests or lockfile "
+                    "edges holding the vulnerable transitive version (exit code 30 during rescan)."
+                ),
+                recommendation=c_group.recommended_action,
+                action_taken=(
+                    f"Bundled {c_group.plans_count} coupled dependency plans for coordinated batch approval "
+                    "and automatic campaign coalescing."
+                ),
+                human_decision=(
+                    f"Approve the full bundle at once using '{c_group.cli_command}' or select all peer plans in the approval queue."
+                ),
+                evidence_summary=f"Dependency graph and lockfile closure analysis across {c_group.plans_count} plans.",
+                packages_affected=c_group.target_packages,
+                count=c_group.plans_count,
             )
         )
 

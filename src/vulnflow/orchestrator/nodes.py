@@ -6,6 +6,7 @@ Implements individual state transformation node handlers in LangGraph.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -37,6 +38,12 @@ from vulnflow.contracts.remediation_plan import (
     VerificationResult,
 )
 from vulnflow.contracts.state import VulnFlowState
+from vulnflow.core.coupling import (
+    bare_pkg_name as _bare_pkg_name,
+    coupled_cluster_details,
+    find_coupled_plan_clusters as _find_coupled_plan_clusters,
+    lockfile_dependency_closure as _lockfile_dependency_closure,
+)
 from vulnflow.core.dedupe import DeduplicationEngine
 from vulnflow.core.redaction import redact_secrets
 from vulnflow.knowledge.graph.queries import find_blast_radius
@@ -637,6 +644,31 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
             )
 
         state.plans = plans
+        pending_dep_plans = [p for p in plans if p.requires_approval]
+        for detail in coupled_cluster_details(
+            pending_dep_plans,
+            state.findings,
+            state.repo_path,
+            default_ecosystem=state.ecosystem,
+        ):
+            cluster = detail["plans"]
+            if all(p.id in already_audited for p in cluster):
+                continue
+            cluster_ids = [p.id for p in cluster]
+            state.append_audit(
+                "COUPLED_APPROVAL_BUNDLE_DETECTED",
+                "planner_agent",
+                {
+                    "ecosystem": detail["ecosystem"],
+                    "plan_ids": cluster_ids,
+                    "packages": [p.target_package or p.root_cause_id for p in cluster],
+                    "shared_dependencies": detail["shared_dependencies"],
+                    "recommended_command": (
+                        f"vulnflow approve --plan-id {','.join(cluster_ids)} "
+                        f"--resume --repo {state.repo_path}"
+                    ),
+                },
+            )
         state.append_audit(
             "PLANNER_LLM_ENRICHMENT_SUMMARY",
             "planner_agent",
@@ -1180,31 +1212,72 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 return True
             return git_server.git_has_branch(branch, worktree)
 
-        # Group dependency plans by reconciled branch, or keep isolated per-plan branches
+        # Group dependency plans by campaign batching, coupled transitive dependencies,
+        # reconciled branch, or isolated per-plan branches.
         dep_branch_groups: dict[str, list[RemediationPlan]] = {}
-        unbranched_by_eco: dict[str, list[RemediationPlan]] = {}
-        for p in dep_plans:
-            if p.branch_name:
-                dep_branch_groups.setdefault(p.branch_name, []).append(p)
-            elif settings.reconcile.campaign_batching:
-                eco = infer_plan_ecosystem(p, state.ecosystem)
-                unbranched_by_eco.setdefault(eco, []).append(p)
-            else:
-                if p.plan_key:
-                    b_name = derive_branch_name(p.plan_key, p.root_cause_id)
+        if settings.reconcile.campaign_batching:
+            unbranched_by_eco: dict[str, list[RemediationPlan]] = {}
+            for p in dep_plans:
+                if p.branch_name:
+                    dep_branch_groups.setdefault(p.branch_name, []).append(p)
                 else:
-                    b_name = f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('PKG-', '')}"
-                dep_branch_groups.setdefault(b_name, []).append(p)
+                    eco = infer_plan_ecosystem(p, state.ecosystem)
+                    unbranched_by_eco.setdefault(eco, []).append(p)
+            multi_eco_campaigns = sum(1 for pls in unbranched_by_eco.values() if len(pls) > 1)
+            for eco, eco_plans in unbranched_by_eco.items():
+                if len(eco_plans) > 1:
+                    eco_suffix = f"{eco.lower()}-" if multi_eco_campaigns > 1 else ""
+                    b_name = f"vulnflow/campaign-{eco_suffix}{state.run_id[:8]}"
+                else:
+                    p0 = eco_plans[0]
+                    b_name = f"vulnflow/fix-{p0.root_cause_id.replace(':', '-').replace('PKG-', '')}"
+                dep_branch_groups.setdefault(b_name, []).extend(eco_plans)
+        else:
+            lock_closure = _lockfile_dependency_closure(repo_p)
+            plans_by_eco: dict[str, list[RemediationPlan]] = {}
+            for p in dep_plans:
+                eco = infer_plan_ecosystem(p, state.ecosystem)
+                plans_by_eco.setdefault(eco, []).append(p)
 
-        multi_eco_campaigns = sum(1 for pls in unbranched_by_eco.values() if len(pls) > 1)
-        for eco, eco_plans in unbranched_by_eco.items():
-            if len(eco_plans) > 1:
-                eco_suffix = f"{eco.lower()}-" if multi_eco_campaigns > 1 else ""
-                b_name = f"vulnflow/campaign-{eco_suffix}{state.run_id[:8]}"
-            else:
-                p0 = eco_plans[0]
-                b_name = f"vulnflow/fix-{p0.root_cause_id.replace(':', '-').replace('PKG-', '')}"
-            dep_branch_groups.setdefault(b_name, []).extend(eco_plans)
+            multi_eco = len(plans_by_eco) > 1
+            for eco, eco_plans in plans_by_eco.items():
+                clusters = _find_coupled_plan_clusters(eco_plans, state.findings, lock_closure)
+                for cluster in clusters:
+                    if len(cluster) == 1:
+                        p = cluster[0]
+                        if p.branch_name:
+                            b_name = p.branch_name
+                        elif p.plan_key:
+                            b_name = derive_branch_name(p.plan_key, p.root_cause_id)
+                        else:
+                            b_name = f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('PKG-', '')}"
+                        dep_branch_groups.setdefault(b_name, []).append(p)
+                    else:
+                        existing_branches = {p.branch_name for p in cluster if p.branch_name}
+                        if len(existing_branches) == 1 and len(cluster) == sum(
+                            1 for p in cluster if p.branch_name
+                        ):
+                            b_name = next(iter(existing_branches))
+                        else:
+                            digest = hashlib.sha256(
+                                ",".join(sorted(pl.id for pl in cluster)).encode("utf-8")
+                            ).hexdigest()[:8]
+                            eco_suffix = f"{eco.lower()}-" if multi_eco else ""
+                            b_name = f"vulnflow/campaign-{eco_suffix}{digest}"
+                        dep_branch_groups.setdefault(b_name, []).extend(cluster)
+                        state.append_audit(
+                            "COUPLED_PLANS_COALESCED",
+                            "orchestrator",
+                            {
+                                "branch": b_name,
+                                "ecosystem": eco,
+                                "plan_ids": [pl.id for pl in cluster],
+                                "packages": [
+                                    pl.target_package or pl.root_cause_id for pl in cluster
+                                ],
+                                "reason": "shared_transitive_or_lockfile_dependency",
+                            },
+                        )
 
         for branch_name, branch_dep_plans in dep_branch_groups.items():
             is_campaign = len(branch_dep_plans) > 1 or branch_name.startswith("vulnflow/campaign-")
@@ -1855,6 +1928,46 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
                     else fid
                     for fid in unresolved_ids[:10]
                 ]
+                repo_root_p = Path(state.repo_path)
+                pkg_json_p = repo_root_p / "package.json"
+                if pkg_json_p.is_file() and not pkg_json_p.is_symlink():
+                    try:
+                        pkg_data = json.loads(pkg_json_p.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        pkg_data = {}
+                    direct_manifest_deps = {
+                        str(k).lower()
+                        for sec in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+                        if isinstance(pkg_data.get(sec), dict)
+                        for k in pkg_data[sec]
+                    }
+                    approved_direct = {
+                        _bare_pkg_name(pl.target_package or pl.root_cause_id)
+                        for pl in branch_plans
+                    }
+                    unresolved_pkgs = {
+                        _bare_pkg_name(finding_by_id[fid].package)
+                        for fid in unresolved_ids
+                        if fid in finding_by_id
+                    } - {""}
+                    if unresolved_pkgs and direct_manifest_deps:
+                        lock_closure = _lockfile_dependency_closure(repo_root_p)
+                        holding_parents = sorted(
+                            dep
+                            for dep in direct_manifest_deps - approved_direct
+                            if unresolved_pkgs & lock_closure.get(dep, set())
+                        )
+                        if holding_parents:
+                            result_dict["holding_direct_dependencies"] = holding_parents[:10]
+                            hint = (
+                                "Unresolved transitive finding(s) are also pinned in lockfile by "
+                                f"unapproved direct dependencies: {', '.join(holding_parents[:6])}."
+                            )
+                            result_dict["details"] = (
+                                f"{result_dict['details']} {hint}".strip()
+                                if result_dict.get("details")
+                                else hint
+                            )
             if ver_res.new_finding_ids:
                 scan_by_id = {
                     str(item.get("id")): item

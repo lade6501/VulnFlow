@@ -33,6 +33,8 @@ from vulnflow.contracts.approval import (
     PendingApprovalSummaryItem,
     PendingApprovalSummaryListResponse,
 )
+from vulnflow.contracts.finding import Finding
+from vulnflow.contracts.remediation_plan import RemediationAction, RemediationPlan
 from vulnflow.core.approval_tokens import (
     ApprovalTokenError,
     is_remote_repo_slug,
@@ -40,6 +42,7 @@ from vulnflow.core.approval_tokens import (
     mark_token_consumed,
     verify_email_action_token,
 )
+from vulnflow.core.coupling import coupled_cluster_details
 from vulnflow.core.sso_auth import (
     AuthenticatedUser,
     SSOConfig,
@@ -146,6 +149,99 @@ def _finding_map(state_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if isinstance(finding, dict) and finding.get("id"):
             findings[str(finding["id"])] = finding
     return findings
+
+
+def _annotate_coupled_approvals(pending: list[PendingApprovalResponse]) -> None:
+    """Populate coupled_plan_ids and coupled_packages for pending plans sharing transitive edges."""
+    if len(pending) <= 1:
+        return
+
+    by_repo: dict[str, list[PendingApprovalResponse]] = {}
+    for item in pending:
+        by_repo.setdefault(item.repo, []).append(item)
+
+    for repo, items in by_repo.items():
+        if len(items) <= 1 or is_remote_repo_slug(repo):
+            continue
+        repo_dir = Path(repo)
+        if not repo_dir.is_dir():
+            continue
+
+        state_findings: list[Finding] = []
+        plan_finding_ids: dict[str, list[str]] = {}
+        p_state_f = repo_dir / ".vulnflow" / "pending_state.json"
+        if p_state_f.is_file():
+            try:
+                st_data = json.loads(p_state_f.read_text(encoding="utf-8"))
+                for raw_f in st_data.get("deduped_findings") or st_data.get("findings") or []:
+                    if isinstance(raw_f, dict):
+                        try:
+                            state_findings.append(Finding.from_dict(raw_f))
+                        except Exception:
+                            continue
+                for raw_p in st_data.get("pending_approval_plans") or []:
+                    if isinstance(raw_p, dict) and raw_p.get("id"):
+                        plan_finding_ids[str(raw_p["id"])] = [
+                            str(fid) for fid in (raw_p.get("finding_ids") or [])
+                        ]
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+
+        synth_plans: list[RemediationPlan] = []
+        item_by_id: dict[str, PendingApprovalResponse] = {}
+        for item in items:
+            raw_act = (item.action or "BUMP").lower()
+            try:
+                action = RemediationAction(raw_act)
+            except ValueError:
+                continue
+            item_by_id[item.id] = item
+            synth_plans.append(
+                RemediationPlan(
+                    id=item.id,
+                    root_cause_id=f"PKG-{item.target_package}",
+                    finding_ids=plan_finding_ids.get(item.id, []),
+                    action=action,
+                    target_package=item.target_package,
+                    target_version=item.proposed_version,
+                    rationale=item.rationale or item.reason,
+                )
+            )
+
+        for detail in coupled_cluster_details(synth_plans, state_findings, repo_dir):
+            cluster = detail["plans"]
+            cluster_ids = [p.id for p in cluster]
+            cluster_pkgs = {
+                p.id: (p.target_package or p.root_cause_id) for p in cluster
+            }
+            shared = [str(s) for s in (detail.get("shared_dependencies") or [])]
+            shared_preview = ", ".join(shared[:6]) + (
+                f" (+{len(shared) - 6} more)" if len(shared) > 6 else ""
+            )
+            for pid in cluster_ids:
+                target_item = item_by_id.get(pid)
+                if not target_item:
+                    continue
+                peer_ids = [oid for oid in cluster_ids if oid != pid]
+                peer_pkgs = [cluster_pkgs[oid] for oid in peer_ids]
+                peer_preview = ", ".join(peer_pkgs[:4]) + (
+                    f" (+{len(peer_pkgs) - 4} more)" if len(peer_pkgs) > 4 else ""
+                )
+                target_item.coupled_plan_ids = peer_ids
+                target_item.coupled_packages = peer_pkgs
+                target_item.shared_dependencies = shared
+                if shared_preview:
+                    target_item.coupled_reason = (
+                        f"Coupled with {peer_preview} via shared transitive/lockfile dependencies "
+                        f"({shared_preview}). Approve all coupled plans together so shared pins "
+                        "resolve atomically and post-fix verification passes."
+                    )
+                else:
+                    target_item.coupled_reason = (
+                        f"Coupled with {peer_preview} via shared transitive or lockfile dependency edges. "
+                        "Approve all coupled plans together so shared pins resolve atomically and "
+                        "post-fix verification passes."
+                    )
 
 
 def _pending_from_saved_runs(
@@ -386,6 +482,7 @@ def get_approval_queue(
                 )
             )
         pending.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
+        _annotate_coupled_approvals(pending)
         queue.plans = pending
         return queue
 
@@ -489,6 +586,7 @@ def get_approval_queue(
                 logger.debug("Could not read pending state file %s: %s", p_state_f, exc)
 
     pending.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
+    _annotate_coupled_approvals(pending)
     queue.plans = pending
     return queue
 
@@ -573,6 +671,10 @@ def get_approval_summary(
             ecosystem=plan.ecosystem,
             required_groups=plan.required_groups,
             satisfied_groups=plan.satisfied_groups,
+            coupled_plan_ids=plan.coupled_plan_ids,
+            coupled_packages=plan.coupled_packages,
+            shared_dependencies=plan.shared_dependencies,
+            coupled_reason=plan.coupled_reason,
             created_at=plan.created_at,
         )
         for plan in full_queue.plans

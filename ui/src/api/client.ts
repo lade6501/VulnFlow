@@ -280,6 +280,10 @@ export interface PendingApprovalItem {
   diff?: string;
   requiredGroups?: string[];
   satisfiedGroups?: string[];
+  coupledPlanIds?: string[];
+  coupledPackages?: string[];
+  sharedDependencies?: string[];
+  coupledReason?: string | null;
   createdAt?: string;
 }
 
