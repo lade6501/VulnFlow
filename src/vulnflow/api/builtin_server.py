@@ -41,6 +41,7 @@ from api.routes.auth import (
     handle_auth_otp_verify,
     handle_auth_session,
 )
+from api.routes.copilot import ask_workspace_copilot
 from api.routes.events import get_events_config, iter_sse_events, parse_last_event_id
 from api.routes.graph import get_graph_data
 from api.routes.metrics import (
@@ -412,6 +413,19 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                         question=str(body.get("question", "")),
                         limit=limit,
                         assumptions=body.get("assumptions") if isinstance(body.get("assumptions"), dict) else None,
+                    ),
+                )
+                return
+            if path == "/api/copilot/ask":
+                body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+                run_id = str(body["run_id"]).strip() if body.get("run_id") else None
+                plan_id = str(body["plan_id"]).strip() if body.get("plan_id") else None
+                self._send_json(
+                    200,
+                    ask_workspace_copilot(
+                        question=str(body.get("question", "")),
+                        run_id=run_id,
+                        plan_id=plan_id,
                     ),
                 )
                 return

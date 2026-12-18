@@ -228,7 +228,8 @@ class VulnFlowConfig:
         role_models: Dict[str, str] = {}
         for r in known_roles:
             m = (
-                os.getenv(f"VULNFLOW_ROLE_MODEL_{r.upper()}")
+                os.getenv(f"VULNFLOW_LLM_MODEL_{r.upper()}")
+                or os.getenv(f"VULNFLOW_ROLE_MODEL_{r.upper()}")
                 or os.getenv(f"ROLE_MODEL_{r.upper()}")
                 or ""
             ).strip()
@@ -238,7 +239,8 @@ class VulnFlowConfig:
         role_providers: Dict[str, str] = {}
         for r in known_roles:
             p = (
-                os.getenv(f"VULNFLOW_ROLE_PROVIDER_{r.upper()}")
+                os.getenv(f"VULNFLOW_LLM_PROVIDER_{r.upper()}")
+                or os.getenv(f"VULNFLOW_ROLE_PROVIDER_{r.upper()}")
                 or os.getenv(f"ROLE_PROVIDER_{r.upper()}")
                 or ""
             ).strip()

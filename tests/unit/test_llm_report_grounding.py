@@ -90,12 +90,19 @@ def test_scan_repo_package_usage_finds_call_sites_and_skips_node_modules(tmp_pat
     ignored.mkdir(parents=True)
     (ignored / "index.js").write_text("axios.ignored();", encoding="utf-8")
 
+    # Simulate CI checkout of VulnFlow inside .vulnflow-engine with many files
+    engine_dir = tmp_path / ".vulnflow-engine" / "src"
+    engine_dir.mkdir(parents=True)
+    for idx in range(200):
+        (engine_dir / f"mod_{idx:03d}.py").write_text("import axios\n", encoding="utf-8")
+
     usage = scan_repo_package_usage(tmp_path, "npm:axios", "npm")
     assert usage["production_files"] == ["src/api/client.js"]
     assert usage["test_files"] == ["tests/api.test.js"]
     assert "axios.create" in usage["observed_symbols"]
     assert "axios.post" in usage["observed_symbols"]
     assert all("node_modules" not in f for f in usage["files_with_usage"])
+    assert all(".vulnflow-engine" not in f for f in usage["files_with_usage"])
 
 
 def test_planner_enrichment_passes_repo_usage_and_surfaces_in_reports(tmp_path: Path) -> None:
