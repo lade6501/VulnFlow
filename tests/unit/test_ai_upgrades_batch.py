@@ -340,3 +340,71 @@ def test_ask_workspace_copilot_grounded_and_injection_safe() -> None:
     assert "PLAN-LODASH" in resp["answer"]
     assert "<untrusted_vulnflow_context>" in client.prompts[0]
     assert "<untrusted_user_question>" in client.prompts[0]
+
+
+def test_copilot_auto_detects_run_id_and_includes_compact_failure_diagnostics() -> None:
+    """Asking about RUN-... from workspace scope resolves run diagnostics cleanly."""
+
+    class _CaptureLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__(default_model="copilot-fast")
+            self.prompts: List[str] = []
+
+        def get_provider_name(self) -> str:
+            return "mock"
+
+        def complete(
+            self,
+            messages: List[LLMMessage | Dict[str, str]],
+            model: str | None = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            del model, temperature, max_tokens, kwargs
+            self.prompts.append("\n".join(m.content for m in self._normalize_messages(messages)))
+            return LLMResponse(
+                content="Verification failed because cookie-parser still pins cookie@0.3.1.",
+                model=self.default_model,
+                provider="mock",
+            )
+
+    failed_run = {
+        "run_id": "RUN-6c63d781323a",
+        "repo_path": "vishal-lade/test-vulnflow-repo",
+        "terminal_status": "failed_verification",
+        "exit_code": 30,
+        "evidence_snapshot": {
+            "blocking_reason": "Verification failed on campaign branch.",
+            "verification_results": [
+                {
+                    "branch": "vulnflow/campaign-0140da11",
+                    "verified": False,
+                    "details": "1 approved finding(s) still present; cookie-parser holds cookie@0.3.1.",
+                    "holding_direct_dependencies": ["cookie-parser"],
+                    "unresolved_finding_details": ["npm:cookie@0.3.1 (CVE-2024-47764)"],
+                    "remaining_finding_ids": [f"FND-{i}" for i in range(450)],
+                    "resolved_finding_ids": ["FND-1", "FND-2"],
+                }
+            ],
+            "audit_events": [],
+        },
+    }
+    client = _CaptureLLM()
+    with (
+        patch("api.routes.copilot.get_run", return_value=failed_run),
+        patch("api.routes.copilot.get_run_report", return_value="# Run Report\nFailed due to cookie-parser"),
+    ):
+        resp = ask_workspace_copilot(
+            "why this run failed RUN-6c63d781323a",
+            run_id=None,
+            client=client,
+        )
+
+    assert resp["status"] == "ok"
+    assert resp["scope"] == "run:RUN-6c63d781323a"
+    prompt_body = client.prompts[0]
+    assert "cookie-parser" in prompt_body
+    assert "CVE-2024-47764" in prompt_body
+    assert '"remaining_findings_count": 450' in prompt_body
+    assert "FND-449" not in prompt_body

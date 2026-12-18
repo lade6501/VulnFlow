@@ -470,6 +470,73 @@ export async function submitPlanApproval(
   }
 }
 
+export async function submitBatchPlanApproval(
+  planIds: string[],
+  approved: boolean,
+  reviewer: string = 'security-lead@corp.internal',
+  reason: string = '',
+  reviewerGroup: string = 'security',
+  repoPath?: string,
+  runId?: string | null,
+  apiToken?: string,
+): Promise<{ ok: boolean; status: string; count?: number; terminalStatus?: string; error?: string }> {
+  const trimmedReason = reason.trim();
+  if (!trimmedReason) {
+    return { ok: false, status: 'validation_error', error: 'Approval or rejection message is required.' };
+  }
+  try {
+    const res = await fetch(`${API_BASE}/api/approvals/batch`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiToken ? { Authorization: `Bearer ${apiToken}` } : {}),
+      },
+      body: JSON.stringify({
+        plan_ids: planIds,
+        approved,
+        reviewer,
+        reviewer_group: reviewerGroup,
+        reason: trimmedReason,
+        repo_path: repoPath || '.',
+        run_id: runId || undefined,
+        resume: true,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvals.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runs.lists() });
+      if (typeof data.run_id === 'string' && data.run_id) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.runs.detail(data.run_id) });
+      }
+    }
+    const detailError = typeof data.detail === 'string'
+      ? data.detail
+      : Array.isArray(data.detail) && typeof data.detail[0]?.msg === 'string'
+        ? data.detail[0].msg
+        : typeof data.error === 'string'
+          ? data.error
+          : undefined;
+    const decisions = Array.isArray(data.decisions) ? data.decisions : [];
+    const aggregateStatus = decisions.every((d: { status?: string }) => d.status === 'approved')
+      ? 'approved'
+      : decisions.some((d: { status?: string }) => d.status === 'rejected')
+        ? 'rejected'
+        : 'pending';
+    return {
+      ok: res.ok,
+      status: res.ok ? aggregateStatus : (res.status === 401 ? 'unauthorized' : res.status === 403 ? 'forbidden' : 'error'),
+      count: typeof data.count === 'number' ? data.count : planIds.length,
+      terminalStatus: data.terminal_status,
+      error: detailError,
+    };
+  } catch (err) {
+    console.warn('Batch approval decision request failed', err);
+    return { ok: false, status: 'error' };
+  }
+}
+
 export interface EvalArtifact {
   artifact: string;
   generated_at?: string;

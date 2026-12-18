@@ -46,6 +46,13 @@ class ApprovalDecisionRequest(ApprovalApiModel):
         return data
 
 
+class BatchApprovalDecisionRequest(ApprovalDecisionRequest):
+    """A reviewer's batch decision for a coupled or multi-plan bundle."""
+
+    plan_ids: list[str] = Field(min_length=1, max_length=200, alias="planIds")
+    run_id: str | None = Field(default=None, alias="runId")
+
+
 class PendingApprovalResponse(ApprovalApiModel):
     """One remediation proposal currently awaiting human review."""
 

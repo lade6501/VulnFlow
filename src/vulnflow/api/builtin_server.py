@@ -30,6 +30,7 @@ from api.routes.approvals import (
     get_approval_summary,
     render_email_action_confirmation_html,
     submit_approval,
+    submit_batch_approval,
     validate_approval_repo_target,
 )
 from api.routes.auth import (
@@ -66,7 +67,10 @@ from api.security import (
     validate_run_payload,
     webhook_signature_valid,
 )
-from vulnflow.contracts.approval import ApprovalDecisionRequest
+from vulnflow.contracts.approval import (
+    ApprovalDecisionRequest,
+    BatchApprovalDecisionRequest,
+)
 
 logger = logging.getLogger("vulnflow.api.server")
 
@@ -459,6 +463,38 @@ class VulnFlowBuiltinHandler(http.server.BaseHTTPRequestHandler):
                     self._send_bytes(
                         status_code, html_body.encode("utf-8"), "text/html; charset=utf-8"
                     )
+                return
+
+            # 4a. Batch approve coupled plans
+            if path == "/api/approvals/batch":
+                req_headers = {key.lower(): value for key, value in self.headers.items()}
+                try:
+                    batch_model = BatchApprovalDecisionRequest.model_validate_json(raw_body)
+                except ValidationError as exc:
+                    self._send_json(422, {"detail": exc.errors()})
+                    return
+                repo_target = validate_approval_repo_target(batch_model.repo_path)
+                auth_status, effective_reviewer, auth_err = authorize_api_approval_actor(
+                    headers=req_headers,
+                    reviewer_group=batch_model.reviewer_group,
+                    repo_path=repo_target,
+                    requested_reviewer=batch_model.reviewer,
+                    api_token_authorized=mutation_authorized(req_headers),
+                )
+                if auth_status != 200:
+                    self._send_json(auth_status, {"error": auth_err})
+                    return
+                batch_res = submit_batch_approval(
+                    plan_ids=batch_model.plan_ids,
+                    approved=batch_model.approved,
+                    reviewer=effective_reviewer,
+                    reviewer_group=batch_model.reviewer_group,
+                    reason=batch_model.reason,
+                    repo_path=repo_target,
+                    run_id=batch_model.run_id,
+                    resume=batch_model.resume,
+                )
+                self._send_json(200, batch_res)
                 return
 
             # 4. Approve plan

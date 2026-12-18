@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,67 @@ from vulnflow.store.run_store import default_run_store
 logger = logging.getLogger("vulnflow.api.copilot")
 
 
+_RUN_ID_MENTION_RE = re.compile(r"\b(RUN-[A-Za-z0-9-]+)\b")
+
+
+def _compact_verification_results(raw_verifications: Any) -> list[dict[str, Any]]:
+    """Summarize verification entries with diagnostics without huge remaining_finding_ids lists."""
+    if not isinstance(raw_verifications, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_verifications[:5]:
+        if not isinstance(item, dict):
+            continue
+        out.append(
+            {
+                "branch": item.get("branch"),
+                "verified": item.get("verified"),
+                "rescan_clean": item.get("rescan_clean"),
+                "details": item.get("details"),
+                "holding_direct_dependencies": item.get("holding_direct_dependencies"),
+                "unresolved_finding_details": item.get("unresolved_finding_details"),
+                "new_finding_ids": list(item.get("new_finding_ids") or [])[:8],
+                "resolved_count": len(item.get("resolved_finding_ids") or []),
+                "remaining_findings_count": len(item.get("remaining_finding_ids") or []),
+            }
+        )
+    return out
+
+
+def _compact_failure_audit_events(audit_events: list[Any]) -> list[dict[str, Any]]:
+    """Extract concise failure, retry, and coupling audit events from a run snapshot."""
+    interesting = {
+        "VERIFICATION_FAILED",
+        "VERIFY_RETRY_TRIGGERED",
+        "PR_CREATION_FAILED",
+        "BRANCH_FIX_FAILED",
+        "COUPLED_APPROVAL_BUNDLE_DETECTED",
+        "COUPLED_PLANS_COALESCED",
+    }
+    out: list[dict[str, Any]] = []
+    for ev in audit_events:
+        if not isinstance(ev, dict):
+            continue
+        et = str(ev.get("event_type") or "")
+        if et not in interesting:
+            continue
+        payload = ev.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if et == "VERIFICATION_FAILED":
+            compact_payload: dict[str, Any] = {
+                "branches": _compact_verification_results(payload.get("branches")),
+            }
+        else:
+            compact_payload = {
+                k: (v[:10] if isinstance(v, list) else v)
+                for k, v in payload.items()
+                if k != "remaining_finding_ids"
+            }
+        out.append({"event_type": et, "payload": compact_payload})
+    return out[-10:]
+
+
 def _compact_run_context(
     run_id: str,
     question: str,
@@ -39,7 +101,6 @@ def _compact_run_context(
     snapshot = run.get("evidence_snapshot")
     snap: dict[str, Any] = snapshot if isinstance(snapshot, dict) else {}
     raw_report = get_run_report(run_id)
-    report: dict[str, Any] = raw_report if isinstance(raw_report, dict) else {}
 
     raw_plans_obj = snap.get("plans")
     raw_plans: list[Any] = raw_plans_obj if isinstance(raw_plans_obj, list) else []
@@ -132,28 +193,73 @@ def _compact_run_context(
         None,
     )
 
+    raw_test_results = snap.get("test_results")
+    compact_tests: list[dict[str, Any]] = []
+    if isinstance(raw_test_results, list):
+        for tr in raw_test_results[:5]:
+            if not isinstance(tr, dict):
+                continue
+            compact_tests.append(
+                {
+                    "branch": tr.get("branch"),
+                    "passed": tr.get("passed"),
+                    "exit_code": tr.get("exit_code"),
+                    "tests_failed": tr.get("tests_failed"),
+                    "error": str(tr.get("error") or tr.get("stderr") or "")[:400] or None,
+                }
+            )
+
     context = {
         "run_id": run_id,
         "found": True,
         "repo_path": run.get("repo_path") or snap.get("repo_path"),
         "terminal_status": run.get("terminal_status") or snap.get("terminal_status"),
         "exit_code": run.get("exit_code") if run.get("exit_code") is not None else snap.get("exit_code"),
-        "blocking_reason": snap.get("blocking_reason"),
+        "blocking_reason": snap.get("blocking_reason") or run.get("blocking_reason"),
+        "error": snap.get("error") or run.get("error"),
         "executive_brief": exec_brief,
-        "report_summary": report.get("executive_summary") if isinstance(report, dict) else None,
+        "report_summary": raw_report.get("executive_summary") if isinstance(raw_report, dict) else None,
+        "report_excerpt": raw_report[:1200] if isinstance(raw_report, str) and raw_report.strip() else None,
         "plans": compact_plans,
         "pull_requests": snap.get("pull_requests", [])[:5],
-        "verification_results": snap.get("verification_results", [])[:5],
+        "test_results": compact_tests,
+        "verification_results": _compact_verification_results(snap.get("verification_results")),
+        "failure_and_coupling_events": _compact_failure_audit_events(audit_events),
         "advisories": advisories,
     }
     return context, citations
 
 
 def _compact_workspace_context() -> dict[str, Any]:
-    """Build bounded context across recent runs and pending approvals."""
+    """Build bounded context across recent runs, failed-run diagnostics, and pending approvals."""
     runs = default_run_store.list_runs(limit=20)
     pending = _extract_pending_items()
     metrics = build_metrics(runs, pending_approvals=pending, include_interactive_spend=True)
+
+    latest_failed_diag: dict[str, Any] | None = None
+    for r in runs[:5]:
+        rid = str(r.get("run_id") or "")
+        st = str(r.get("terminal_status") or "")
+        if rid and (st in {"failed_verification", "error", "blocked_policy"} or r.get("exit_code") not in (None, 0, 10)):
+            failed_full = get_run(rid)
+            if isinstance(failed_full, dict):
+                snap = failed_full.get("evidence_snapshot")
+                snap_dict = snap if isinstance(snap, dict) else {}
+                latest_failed_diag = {
+                    "run_id": rid,
+                    "terminal_status": failed_full.get("terminal_status"),
+                    "exit_code": failed_full.get("exit_code"),
+                    "blocking_reason": snap_dict.get("blocking_reason") or failed_full.get("blocking_reason"),
+                    "error": snap_dict.get("error") or failed_full.get("error"),
+                    "verification_results": _compact_verification_results(
+                        snap_dict.get("verification_results")
+                    ),
+                    "failure_and_coupling_events": _compact_failure_audit_events(
+                        list(snap_dict.get("audit_events") or [])
+                    ),
+                }
+            break
+
     return {
         "scope": "workspace",
         "metrics": {
@@ -161,6 +267,7 @@ def _compact_workspace_context() -> dict[str, Any]:
             "rates": metrics.get("rates"),
             "roi": metrics.get("roi"),
         },
+        "latest_failed_run_diagnostics": latest_failed_diag,
         "pending_approvals": [
             {
                 "plan_id": item.get("plan_id"),
@@ -178,6 +285,7 @@ def _compact_workspace_context() -> dict[str, Any]:
                 "repo_path": r.get("repo_path"),
                 "terminal_status": r.get("terminal_status"),
                 "exit_code": r.get("exit_code"),
+                "blocking_reason": r.get("blocking_reason"),
                 "plans_count": r.get("plans_count"),
                 "prs_count": r.get("prs_count"),
             }
@@ -208,14 +316,28 @@ def ask_workspace_copilot(
         }
 
     citations: list[str] = []
-    if run_id and run_id.strip():
-        context_obj, citations = _compact_run_context(run_id.strip(), cleaned, plan_id=plan_id)
+    explicit_run_id = (run_id or "").strip() or None
+    if explicit_run_id:
+        context_obj, citations = _compact_run_context(explicit_run_id, cleaned, plan_id=plan_id)
         if not context_obj.get("found"):
-            return {"status": "error", "error": f"Run '{run_id}' was not found."}
-        scope = f"run:{run_id.strip()}"
+            return {"status": "error", "error": f"Run '{explicit_run_id}' was not found."}
+        scope = f"run:{explicit_run_id}"
+        run_id = explicit_run_id
     else:
-        context_obj = _compact_workspace_context()
-        scope = "workspace"
+        matched = _RUN_ID_MENTION_RE.search(cleaned)
+        if matched:
+            inferred_id = matched.group(1)
+            inferred_ctx, inferred_cites = _compact_run_context(inferred_id, cleaned, plan_id=plan_id)
+            if inferred_ctx.get("found"):
+                context_obj, citations = inferred_ctx, inferred_cites
+                scope = f"run:{inferred_id}"
+                run_id = inferred_id
+            else:
+                context_obj = _compact_workspace_context()
+                scope = "workspace"
+        else:
+            context_obj = _compact_workspace_context()
+            scope = "workspace"
 
     try:
         llm = client or create_llm_client(role="explainer")

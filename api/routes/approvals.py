@@ -10,7 +10,7 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import quote
 
 from api.routes.auth import auth_login_url
@@ -151,44 +151,133 @@ def _finding_map(state_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return findings
 
 
-def _annotate_coupled_approvals(pending: list[PendingApprovalResponse]) -> None:
-    """Populate coupled_plan_ids and coupled_packages for pending plans sharing transitive edges."""
+def _annotate_coupled_approvals(
+    pending: Sequence[PendingApprovalResponse | PendingApprovalSummaryItem],
+) -> None:
+    """Populate coupled_plan_ids, coupled_packages, shared_dependencies, and coupled_reason."""
     if len(pending) <= 1:
         return
 
-    by_repo: dict[str, list[PendingApprovalResponse]] = {}
+    by_repo: dict[str, list[PendingApprovalResponse | PendingApprovalSummaryItem]] = {}
     for item in pending:
         by_repo.setdefault(item.repo, []).append(item)
 
-    for repo, items in by_repo.items():
-        if len(items) <= 1 or is_remote_repo_slug(repo):
-            continue
-        repo_dir = Path(repo)
-        if not repo_dir.is_dir():
-            continue
+    runs_cache: list[dict[str, Any]] | None = None
 
-        state_findings: list[Finding] = []
-        plan_finding_ids: dict[str, list[str]] = {}
-        p_state_f = repo_dir / ".vulnflow" / "pending_state.json"
-        if p_state_f.is_file():
+    def _absorb_snapshot(
+        snap: dict[str, Any],
+        state_findings: list[Finding],
+        seen_finding_ids: set[str],
+        plan_finding_ids: dict[str, list[str]],
+        audit_bundles: list[tuple[list[str], list[str]]],
+    ) -> None:
+        for raw_f in snap.get("deduped_findings") or snap.get("findings") or []:
+            if not isinstance(raw_f, dict):
+                continue
             try:
-                st_data = json.loads(p_state_f.read_text(encoding="utf-8"))
-                for raw_f in st_data.get("deduped_findings") or st_data.get("findings") or []:
-                    if isinstance(raw_f, dict):
-                        try:
-                            state_findings.append(Finding.from_dict(raw_f))
-                        except Exception:
-                            continue
-                for raw_p in st_data.get("pending_approval_plans") or []:
-                    if isinstance(raw_p, dict) and raw_p.get("id"):
-                        plan_finding_ids[str(raw_p["id"])] = [
+                f_obj = Finding.from_dict(raw_f)
+            except Exception:
+                continue
+            if f_obj.id not in seen_finding_ids:
+                seen_finding_ids.add(f_obj.id)
+                state_findings.append(f_obj)
+        for p_key in ("pending_approval_plans", "plans"):
+            for raw_p in snap.get(p_key) or []:
+                if isinstance(raw_p, dict) and raw_p.get("id"):
+                    pid = str(raw_p["id"])
+                    if pid not in plan_finding_ids:
+                        plan_finding_ids[pid] = [
                             str(fid) for fid in (raw_p.get("finding_ids") or [])
                         ]
-            except (OSError, json.JSONDecodeError, TypeError):
-                pass
+        for ev in snap.get("audit_events") or []:
+            if (
+                isinstance(ev, dict)
+                and ev.get("event_type") == "COUPLED_APPROVAL_BUNDLE_DETECTED"
+                and isinstance(ev.get("payload"), dict)
+            ):
+                p = ev["payload"]
+                b_ids = [str(x) for x in (p.get("plan_ids") or []) if x]
+                b_shared = [str(x) for x in (p.get("shared_dependencies") or []) if x]
+                if len(b_ids) > 1:
+                    audit_bundles.append((b_ids, b_shared))
+
+    for repo, items in by_repo.items():
+        if len(items) <= 1:
+            continue
+
+        repo_dir: Path | str = ""
+        if not is_remote_repo_slug(repo):
+            cand = Path(repo)
+            if cand.is_dir():
+                repo_dir = cand
+
+        state_findings: list[Finding] = []
+        seen_finding_ids: set[str] = set()
+        plan_finding_ids: dict[str, list[str]] = {}
+        audit_bundles: list[tuple[list[str], list[str]]] = []
+
+        if isinstance(repo_dir, Path):
+            p_state_f = repo_dir / ".vulnflow" / "pending_state.json"
+            if p_state_f.is_file():
+                try:
+                    st_data = json.loads(p_state_f.read_text(encoding="utf-8"))
+                    if isinstance(st_data, dict):
+                        _absorb_snapshot(
+                            st_data,
+                            state_findings,
+                            seen_finding_ids,
+                            plan_finding_ids,
+                            audit_bundles,
+                        )
+                except (OSError, json.JSONDecodeError, TypeError):
+                    pass
+
+        run_ids = list(
+            dict.fromkeys(
+                str(getattr(item, "run_id", "") or "").strip()
+                for item in items
+                if getattr(item, "run_id", None)
+            )
+        )
+        if run_ids:
+            for rid in run_ids[:5]:
+                try:
+                    run_rec = default_run_store.get_run(rid)
+                except Exception:
+                    run_rec = None
+                if isinstance(run_rec, dict) and isinstance(run_rec.get("evidence_snapshot"), dict):
+                    _absorb_snapshot(
+                        run_rec["evidence_snapshot"],
+                        state_findings,
+                        seen_finding_ids,
+                        plan_finding_ids,
+                        audit_bundles,
+                    )
+        elif not state_findings and not audit_bundles:
+            if runs_cache is None:
+                try:
+                    runs_cache = default_run_store.list_runs(limit=15, include_evidence=True)
+                except Exception:
+                    runs_cache = []
+            for run_rec in runs_cache:
+                run_repo = str(run_rec.get("repo_path") or "")
+                if not run_repo:
+                    continue
+                if run_repo == repo or run_repo.rstrip("/").split("/")[-1] == repo.rstrip("/").split("/")[-1]:
+                    snap = run_rec.get("evidence_snapshot")
+                    if isinstance(snap, dict):
+                        _absorb_snapshot(
+                            snap,
+                            state_findings,
+                            seen_finding_ids,
+                            plan_finding_ids,
+                            audit_bundles,
+                        )
+                        if state_findings or audit_bundles:
+                            break
 
         synth_plans: list[RemediationPlan] = []
-        item_by_id: dict[str, PendingApprovalResponse] = {}
+        item_by_id: dict[str, PendingApprovalResponse | PendingApprovalSummaryItem] = {}
         for item in items:
             raw_act = (item.action or "BUMP").lower()
             try:
@@ -204,17 +293,31 @@ def _annotate_coupled_approvals(pending: list[PendingApprovalResponse]) -> None:
                     action=action,
                     target_package=item.target_package,
                     target_version=item.proposed_version,
-                    rationale=item.rationale or item.reason,
+                    rationale=getattr(item, "rationale", "") or getattr(item, "reason", ""),
                 )
             )
 
+        # Merge clusters from both recorded CI lockfile bundles and transitive finding overlap.
+        coupled_groups: dict[tuple[str, ...], tuple[list[str], set[str]]] = {}
+        for b_ids, b_shared in audit_bundles:
+            present = [pid for pid in b_ids if pid in item_by_id]
+            if len(present) > 1:
+                key = tuple(sorted(present))
+                _, shared_acc = coupled_groups.setdefault(key, (present, set()))
+                shared_acc.update(b_shared)
+
         for detail in coupled_cluster_details(synth_plans, state_findings, repo_dir):
-            cluster = detail["plans"]
-            cluster_ids = [p.id for p in cluster]
-            cluster_pkgs = {
-                p.id: (p.target_package or p.root_cause_id) for p in cluster
-            }
-            shared = [str(s) for s in (detail.get("shared_dependencies") or [])]
+            cluster_ids = [p.id for p in detail["plans"]]
+            if len(cluster_ids) <= 1:
+                continue
+            key = tuple(sorted(cluster_ids))
+            existing_ids, shared_acc = coupled_groups.setdefault(key, (cluster_ids, set()))
+            if len(cluster_ids) > len(existing_ids):
+                coupled_groups[key] = (cluster_ids, shared_acc)
+            shared_acc.update(str(s) for s in (detail.get("shared_dependencies") or []))
+
+        for cluster_ids, shared_acc in coupled_groups.values():
+            shared = sorted(shared_acc)
             shared_preview = ", ".join(shared[:6]) + (
                 f" (+{len(shared) - 6} more)" if len(shared) > 6 else ""
             )
@@ -223,7 +326,9 @@ def _annotate_coupled_approvals(pending: list[PendingApprovalResponse]) -> None:
                 if not target_item:
                     continue
                 peer_ids = [oid for oid in cluster_ids if oid != pid]
-                peer_pkgs = [cluster_pkgs[oid] for oid in peer_ids]
+                peer_pkgs = [
+                    item_by_id[oid].target_package for oid in peer_ids if oid in item_by_id
+                ]
                 peer_preview = ", ".join(peer_pkgs[:4]) + (
                     f" (+{len(peer_pkgs) - 4} more)" if len(peer_pkgs) > 4 else ""
                 )
@@ -653,6 +758,7 @@ def get_approval_summary(
                 )
             )
         items.sort(key=lambda item: _created_at_sort_key(item.created_at), reverse=True)
+        _annotate_coupled_approvals(items)
         response.plans = items
         response.count = len(items)
         return response
