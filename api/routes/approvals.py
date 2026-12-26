@@ -1048,7 +1048,7 @@ def _resolve_effective_repo(repo_path: str) -> str:
         return repo_path.strip()
     effective_repo = repo_path
     if SupabaseStore.from_env() is None and effective_repo in (".", "workspace"):
-        for cand in (Path("../fake-vuln-repo"), Path("fake-vuln-repo")):
+        for cand in (Path("../../test-vulnflow-repo"), Path("../test-vulnflow-repo"), Path("test-vulnflow-repo")):
             if (cand / ".vulnflow" / "pending_state.json").exists():
                 return str(cand)
     return effective_repo

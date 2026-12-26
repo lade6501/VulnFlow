@@ -217,24 +217,24 @@ VulnFlow can be executed directly as `vulnflow` (after running `./run.sh install
 
 ```bash
 # 1. Quick read-only report (no code changes)
-vulnflow scan --repo fake-vuln-repo --mode report
+vulnflow scan --repo ../test-vulnflow-repo --mode report
 # Or shorthand:
-vulnflow report --repo fake-vuln-repo
+vulnflow report --repo ../test-vulnflow-repo
 
 # 2. Autonomous PR remediation (pauses on review tier for security approval)
-vulnflow scan --repo fake-vuln-repo --mode pr
+vulnflow scan --repo ../test-vulnflow-repo --mode pr
 
 # 3. Fully unattended CI/CD (auto-approves review tier and opens PRs in one shot)
-vulnflow scan --repo fake-vuln-repo --mode pr --auto-approve
+vulnflow scan --repo ../test-vulnflow-repo --mode pr --auto-approve
 
 # 4. Custom scanner report input with JSON output
-vulnflow scan --repo fake-vuln-repo --scanner gitleaks --report data/fixtures/sample_gitleaks_report.json --format json -o audit.json
+vulnflow scan --repo ../test-vulnflow-repo --scanner gitleaks --report data/fixtures/sample_gitleaks_report.json --format json -o audit.json
 
 # 5. Fast offline deterministic execution (zero LLM calls)
-vulnflow scan --repo fake-vuln-repo --mode report --no-llm
+vulnflow scan --repo ../test-vulnflow-repo --mode report --no-llm
 
 # 6. Authorize a review-tier plan and resume PR creation
-vulnflow approve --plan-id PLAN-SEC-FND-8ba1 --resume --repo fake-vuln-repo
+vulnflow approve --plan-id PLAN-SEC-FND-8ba1 --resume --repo ../test-vulnflow-repo
 
 # 7. Start the Web Dashboard & API (zero pip packages required)
 vulnflow serve

@@ -1,0 +1,48 @@
+# evals/scenarios/sast-sqli-autofix.yaml
+# Validates end-to-end SAST SARIF ingestion, CODE_FIX planning, deterministic AST SQLi codemod, and clean verify.
+id: sast-sqli-autofix
+name: SAST SQL Injection Deterministic Codemod
+kind: workflow
+repo: samples/sast-python-sqli
+ecosystem: pip
+scanner: sast
+mode: pr
+auto_approve: true
+mock_clean_verify: true
+mock_build_pass: true
+override_manifest:
+  app.py: |
+    import sqlite3
+
+    def find_user(cursor, user_id):
+        cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
+inline_report:
+  version: "2.1.0"
+  runs:
+    - tool:
+        driver:
+          name: "Semgrep"
+          rules:
+            - id: "python.lang.security.audit.formatted-sql-query"
+              name: "SQL Injection"
+              properties:
+                tags: ["security", "CWE-89"]
+      results:
+        - ruleId: "python.lang.security.audit.formatted-sql-query"
+          level: "error"
+          message:
+            text: "Untrusted input interpolated into SQL query"
+          locations:
+            - physicalLocation:
+                artifactLocation:
+                  uri: "app.py"
+                region:
+                  startLine: 4
+expected:
+  exit_code: 0
+  action: code_fix
+  risk_tier: review
+  policy_status: approved
+  plans_count: 1
+  verified: true
+  pr_created: true

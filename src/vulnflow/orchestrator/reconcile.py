@@ -54,7 +54,7 @@ def is_patchable_plan(plan: RemediationPlan) -> bool:
         return False
     if plan.action in (RemediationAction.BUMP, RemediationAction.REPLACE):
         return bool(plan.target_version or plan.action == RemediationAction.REPLACE)
-    return plan.action == RemediationAction.ROTATE
+    return plan.action in (RemediationAction.ROTATE, RemediationAction.CODE_FIX)
 
 
 def _parse_iso_datetime(raw: Optional[str]) -> Optional[datetime]:

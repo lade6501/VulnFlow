@@ -78,6 +78,17 @@ class VerifierAgent:
             }
             if baseline_scan and baseline_scan.get("dependency_targets"):
                 finding_types.add("vuln")
+            has_code_edits = any(
+                getattr(p.action, "value", str(p.action)) == "code_fix"
+                or any(
+                    isinstance(ev, dict)
+                    and ev.get("type") in {"code_refactor", "deterministic_codemod", "sast_code_fix", "supervisor_remediation"}
+                    for ev in (p.evidence or [])
+                )
+                for p in plans
+            )
+            if has_code_edits:
+                finding_types.add("sast")
             scan_result = scan_server.scan_verify(
                 repo=repo_path,
                 scanner=scanner,

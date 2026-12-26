@@ -21,6 +21,7 @@ class RemediationAction(str, enum.Enum):
     PIN = "pin"
     REPLACE = "replace"
     ROTATE = "rotate"
+    CODE_FIX = "code_fix"
     RENEW = "renew"
     EXCEPTION = "exception"
     NONE = "none"

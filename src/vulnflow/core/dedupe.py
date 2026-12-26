@@ -45,12 +45,18 @@ class DeduplicationEngine:
             self.deduped_count = 0
             return []
 
-        # Preserve each secret location when multiple credentials share a rule.
+        # Preserve each secret or SAST source location separately.
         grouped: Dict[Tuple[str, str, int | None, str], List[Finding]] = {}
         for f in findings:
             is_secret = f.type == FindingType.SECRET
-            key = (f.package.lower(), f.location.file_path, f.location.line if is_secret else None,
-                   f.id if is_secret else "")
+            is_sast = f.type == FindingType.SAST
+            if is_secret:
+                key = (f.package.lower(), f.location.file_path, f.location.line, f.id)
+            elif is_sast:
+                rule_key = str((f.metadata or {}).get("rule_id") or f.package).lower()
+                key = ("sast", f.location.file_path, f.location.line, rule_key)
+            else:
+                key = (f.package.lower(), f.location.file_path, None, "")
             if key not in grouped:
                 grouped[key] = []
             grouped[key].append(f)

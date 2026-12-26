@@ -47,6 +47,7 @@ from vulnflow.core.coupling import (
 )
 from vulnflow.core.dedupe import DeduplicationEngine
 from vulnflow.core.redaction import redact_secrets
+from vulnflow.core.risk import calculate_sast_risk_tier
 from vulnflow.knowledge.graph.queries import find_blast_radius
 from vulnflow.mcp_servers.build_server import build_server
 from vulnflow.mcp_servers.git_server import git_server
@@ -247,8 +248,12 @@ def ingest_node(state: VulnFlowState) -> VulnFlowState:
                             "Failed reading initial report snippet for format detection"
                         )
             adapter: Any
-            if "sarif" in s_name or state.report_path.endswith(".sarif"):
-                adapter = SARIFAdapter()
+            if (
+                "sarif" in s_name
+                or s_name in {"semgrep", "codeql", "bandit", "spotbugs", "sast"}
+                or state.report_path.endswith(".sarif")
+            ):
+                adapter = SARIFAdapter(default_ecosystem=state.ecosystem)
             elif "grype" in s_name:
                 adapter = GrypeAdapter(default_ecosystem=state.ecosystem)
             elif "osv" in s_name:
@@ -320,6 +325,15 @@ def policy_node(state: VulnFlowState) -> VulnFlowState:
         has_blocked_package = False
         for group in state.root_cause_groups:
             rc_id = group["root_cause_id"].replace("PKG-", "")
+            rc_pkg = str(group.get("root_cause_package") or "")
+            if rc_id.lower().startswith(("sast-", "sast:")) or rc_pkg.lower().startswith("sast:"):
+                group["policy"] = {
+                    "status": PolicyStatus.APPROVED.value,
+                    "rule_matched": "sast_code_remediation_allowed",
+                    "replacement": None,
+                    "reason": "Source code SAST remediation does not introduce third-party packages",
+                }
+                continue
             pkg_eco = state.ecosystem
             if ":" in rc_id:
                 prefix = rc_id.split(":", 1)[0].lower()
@@ -388,6 +402,117 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
             findings_objs = [Finding.from_dict(f) for f in f_dicts]
             # Skip if finding is a secret (already consolidated above)
             if any(f_obj.type == FindingType.SECRET for f_obj in findings_objs):
+                continue
+
+            if any(f_obj.type == FindingType.SAST for f_obj in findings_objs):
+                from vulnflow.contracts.remediation_plan import PolicyResult
+
+                primary_f = findings_objs[0]
+                meta = primary_f.metadata if isinstance(primary_f.metadata, dict) else {}
+                rule_id = str(meta.get("rule_id") or primary_f.package.replace("sast:", "") or rc_id)
+                cwes = sorted(
+                    {
+                        str(c)
+                        for f_obj in findings_objs
+                        for c in ((f_obj.metadata or {}).get("cwe") or [])
+                        if c
+                    }
+                )
+                sast_tier = calculate_sast_risk_tier(
+                    primary_f.severity.value if hasattr(primary_f.severity, "value") else str(primary_f.severity),
+                    cwe_list=cwes,
+                )
+                sast_evidence = [
+                    {
+                        "finding_id": f_obj.id,
+                        "rule_id": (f_obj.metadata or {}).get("rule_id") or rule_id,
+                        "cwe": (f_obj.metadata or {}).get("cwe") or [],
+                        "file_path": f_obj.location.file_path if f_obj.location else "",
+                        "line": f_obj.location.line if f_obj.location else None,
+                        "message": (f_obj.metadata or {}).get("message") or "",
+                        "code_flows": (f_obj.metadata or {}).get("code_flows") or [],
+                        "sarif_fixes": (f_obj.metadata or {}).get("sarif_fixes") or [],
+                        "snippet": (f_obj.metadata or {}).get("snippet") or "",
+                    }
+                    for f_obj in findings_objs
+                ]
+                primary_file = primary_f.location.file_path if primary_f.location else "source"
+                cwe_label = ", ".join(cwes) if cwes else "code security"
+                sast_plan = RemediationPlan(
+                    finding_ids=[f_obj.id for f_obj in findings_objs],
+                    root_cause_id=rc_id,
+                    action=RemediationAction.CODE_FIX,
+                    target_package=f"sast:{rule_id}",
+                    target_version=None,
+                    policy_result=PolicyResult(
+                        status=PolicyStatus.APPROVED.value,
+                        rule_matched="sast_code_remediation_allowed",
+                        reason=(
+                            f"First-party source code fix in {primary_file} ({cwe_label}); "
+                            "requires REVIEW-tier diff approval."
+                        ),
+                    ),
+                    risk_tier=sast_tier,
+                    requires_approval=(sast_tier != RiskTier.AUTO),
+                    evidence=sast_evidence,
+                    rationale=(
+                        f"Remediate static analysis finding `{rule_id}` "
+                        f"({cwe_label}) in `{primary_file}`."
+                    ),
+                )
+                is_test_file = any(
+                    part in {"test", "tests", "__tests__"} or primary_file.lower().startswith("test_")
+                    for part in Path(primary_file).parts
+                )
+                sev_score = {
+                    "critical": 9.5,
+                    "high": 7.8,
+                    "medium": 5.5,
+                    "low": 3.0,
+                    "info": 1.0,
+                }.get(
+                    (primary_f.severity.value if hasattr(primary_f.severity, "value") else str(primary_f.severity)).lower(),
+                    5.5,
+                )
+                plan_contexts[sast_plan.id] = {
+                    "run_id": state.run_id,
+                    "current_version": "source",
+                    "is_direct": True,
+                    "dependency_path": [f"sast:{primary_file}"],
+                    "graph": {
+                        "blast_radius_tier": "MEDIUM" if not is_test_file else "LOW",
+                        "total_affected_dependents": 0,
+                        "dependents": [],
+                        "affected_services": [],
+                        "affected_repos": [],
+                    },
+                    "owners": {
+                        "repository_owner": os.getenv("VULNFLOW_REPOSITORY_OWNER", "unknown"),
+                        "product_owner": os.getenv("VULNFLOW_PRODUCT_OWNER", "unknown"),
+                        "required_approver_groups": [
+                            g.strip()
+                            for g in os.getenv("VULNFLOW_APPROVER_GROUPS", "security").split(",")
+                            if g.strip()
+                        ],
+                    },
+                    "campaign_id": None,
+                    "advisories": [
+                        {
+                            "id": rule_id,
+                            "cve": cwes[0] if cwes else rule_id,
+                            "title": f"{rule_id} ({cwe_label})",
+                            "description": str(meta.get("message") or f"SAST finding in {primary_file}"),
+                            "cvss_score": sev_score,
+                        }
+                    ],
+                    "previous_outcomes": [],
+                    "repo_usage": {
+                        "production_files": [] if is_test_file else [primary_file],
+                        "test_files": [primary_file] if is_test_file else [],
+                        "observed_symbols": [rule_id],
+                    },
+                }
+                plans.append(sast_plan)
                 continue
 
             clean_rc = rc_id.replace("PKG-", "")
@@ -1203,6 +1328,9 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
         rotate_plans = [
             p for p in actionable_approved if p.action == RemediationAction.ROTATE
         ]
+        code_fix_plans = [
+            p for p in actionable_approved if p.action == RemediationAction.CODE_FIX
+        ]
 
         def _should_replace_branch(branch: str, target_plans: list[RemediationPlan]) -> bool:
             if branch in state.created_branches:
@@ -1479,6 +1607,89 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
             if base_branch:
                 git_server.git_checkout(base_branch, worktree)
 
+        # SAST / code-level security remediation plans
+        for p in code_fix_plans:
+            branch_name = (
+                p.branch_name
+                or (derive_branch_name(p.plan_key, p.root_cause_id) if p.plan_key else "")
+                or f"vulnflow/fix-{p.root_cause_id.replace(':', '-').replace('/', '-')[:40]}"
+            )
+            _require_tool_status(
+                git_server.git_branch(
+                    branch_name,
+                    worktree,
+                    base_branch=base_branch,
+                    replace_existing=_should_replace_branch(branch_name, [p]),
+                ),
+                "created",
+                f"Create branch {branch_name}",
+            )
+            if branch_name not in state.created_branches:
+                state.created_branches.append(branch_name)
+            state.append_audit(
+                "BRANCH_CREATED",
+                "git_server",
+                {"branch": branch_name, "repo": state.repo_path, "action": "code_fix"},
+            )
+
+            if default_fixer_agent.supervisor_enabled():
+                fix_result = default_fixer_agent.run_supervisor_remediation(
+                    plan=p,
+                    repo_path=worktree,
+                    branch=branch_name,
+                    ecosystem=state.ecosystem,
+                )
+            else:
+                fix_result = None
+            if not fix_result:
+                fix_result = default_fixer_agent.remediate_sast_finding(
+                    plan=p,
+                    repo_path=worktree,
+                    branch=branch_name,
+                    ecosystem=state.ecosystem,
+                )
+            if fix_result:
+                mod_files = fix_result.get("modified_files") or (
+                    [fix_result["file"]] if fix_result.get("file") else []
+                )
+                for mf in mod_files:
+                    state.append_audit(
+                        "PATCH_APPLIED",
+                        "code_server",
+                        {
+                            "plan_id": p.id,
+                            "branch": branch_name,
+                            "file": mf,
+                            "action": "code_fix",
+                        },
+                    )
+                state.append_audit(
+                    "COMMIT_CREATED",
+                    "git_server",
+                    {
+                        "branch": branch_name,
+                        "message": fix_result.get("rationale", "SAST code fix"),
+                    },
+                )
+                patches.append(
+                    {
+                        "plan_id": p.id,
+                        "branch": branch_name,
+                        "file": ", ".join(mod_files) or "source",
+                        "diff": fix_result.get("diff") or fix_result.get("rationale", "SAST code fix"),
+                        "result": {"status": "applied", "modified_files": len(mod_files)},
+                    }
+                )
+            else:
+                logger.warning(
+                    "SAST code_fix plan %s produced no modifications on branch %s",
+                    p.id,
+                    branch_name,
+                )
+
+            if base_branch:
+                git_server.git_checkout(base_branch, worktree)
+
         for patch_record in patches:
             patch_record["base_revision"] = base_branch
         state.patches = patches
@@ -1533,7 +1744,61 @@ def test_node(state: VulnFlowState) -> VulnFlowState:
                         max_refactor_iters = 2
 
                     refactor_history: list[dict[str, Any]] = []
+                    codemod_tried = False
                     for _refactor_iter in range(max_refactor_iters):
+                        if not codemod_tried:
+                            codemod_tried = True
+                            if default_fixer_agent.supervisor_enabled():
+                                codemod_res = default_fixer_agent.run_supervisor_remediation(
+                                    plan=plan,
+                                    repo_path=state.repo_path,
+                                    branch=branch,
+                                    ecosystem=state.ecosystem,
+                                    test_output=res.get("output", ""),
+                                )
+                            else:
+                                codemod_res = default_fixer_agent.try_deterministic_codemods(
+                                    plan=plan,
+                                    repo_path=state.repo_path,
+                                    branch=branch,
+                                    ecosystem=state.ecosystem,
+                                )
+                            if codemod_res:
+                                state.append_audit(
+                                    "CODE_REFACTORING_APPLIED",
+                                    "fixer_agent",
+                                    {
+                                        "plan_id": plan.id,
+                                        "branch": branch,
+                                        "file": ", ".join(codemod_res.get("modified_files", [])),
+                                        "symbol": ", ".join(codemod_res.get("tools", [])),
+                                        "rationale": codemod_res.get("rationale"),
+                                        "codemod": True,
+                                    },
+                                )
+                                retest_res = build_server.build_test(
+                                    state.repo_path, branch, state.ecosystem
+                                )
+                                retest_passed = (
+                                    retest_res.get("passed", False)
+                                    and retest_res.get("build_clean", False)
+                                    and retest_res.get("verification_available", True)
+                                )
+                                res = retest_res
+                                if retest_passed:
+                                    is_passed = True
+                                    state.append_audit(
+                                        "BUILD_TEST_EXECUTED",
+                                        "build_server",
+                                        {
+                                            "branch": branch,
+                                            "passed": True,
+                                            "exit_code": retest_res.get("exit_code", 0),
+                                            "refactored": True,
+                                            "codemod": True,
+                                        },
+                                    )
+                                    break
                         test_output = res.get("output", "")
                         if refactor_history:
                             refactor_res = default_fixer_agent.attempt_code_refactor(
@@ -1745,6 +2010,9 @@ def pr_node(state: VulnFlowState) -> VulnFlowState:
                         "secret:", ""
                     )
                     title = f"fix(security): rotate {clean_sec} and migrate to environment variable [VulnFlow]"
+                elif plan.action == RemediationAction.CODE_FIX:
+                    clean_rule = (plan.target_package or plan.root_cause_id).replace("sast:", "")
+                    title = f"fix(security): remediate {clean_rule} source vulnerability [VulnFlow]"
                 else:
                     title = f"fix(deps): bump {plan.target_package or 'dependency'} to {plan.target_version or 'secure'} [VulnFlow]"
 
@@ -1922,7 +2190,18 @@ def verify_node(state: VulnFlowState) -> VulnFlowState:
 
         results: list[dict[str, Any]] = []
         baseline_scans: dict[str, dict[str, Any]] = {}
-        baseline_finding_types = sorted({finding.type.value for finding in state.findings})
+        baseline_finding_types_set = {finding.type.value for finding in state.findings}
+        if any(
+            p.action == RemediationAction.CODE_FIX
+            or any(
+                isinstance(ev, dict)
+                and ev.get("type") in {"code_refactor", "deterministic_codemod", "sast_code_fix", "supervisor_remediation"}
+                for ev in (p.evidence or [])
+            )
+            for p in state.approved_plans
+        ):
+            baseline_finding_types_set.add("sast")
+        baseline_finding_types = sorted(baseline_finding_types_set)
         finding_by_id = {finding.id: finding for finding in state.findings}
 
         def _format_finding_brief(
