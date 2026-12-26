@@ -50,17 +50,24 @@ class AdvisoryRetriever:
     Filters strictly by package and ecosystem to prevent hallucinated cross-package contamination.
     """
 
-    def __init__(self, embedder: Optional[EmbeddingProvider] = None) -> None:
+    def __init__(
+        self,
+        embedder: Optional[EmbeddingProvider] = None,
+        *,
+        offline: bool = False,
+    ) -> None:
         self.embedder = embedder or DeterministicHashEmbeddingProvider(dimensions=128)
+        self.offline = offline
         self.chunks: List[AdvisoryChunk] = []
         self._queried_packages: set[str] = set()
         self._seed_builtin_chunks()
 
     def _seed_builtin_chunks(self) -> None:
-        """Seed retriever with known advisory chunks from OSV client cache."""
+        """Seed retriever with known advisory chunks from OSV client local cache."""
         for bare_pkg in BUILTIN_ADVISORIES:
-            self._queried_packages.add(f"{bare_pkg}:npm")
-            osv_items = default_osv_client.query_package(bare_pkg, ecosystem="npm")
+            if self.offline:
+                self._queried_packages.add(f"{bare_pkg}:npm")
+            osv_items = default_osv_client._query_local_cache(bare_pkg, ecosystem="npm")
             for item in osv_items:
                 self.index_advisory(item)
 
@@ -126,7 +133,7 @@ class AdvisoryRetriever:
                 target_eco = "npm"
 
         # Query OSV live if package is not yet indexed or queried
-        if clean_pkg:
+        if clean_pkg and not self.offline:
             cache_key = f"{bare_pkg}:{target_eco.lower()}"
             if cache_key not in self._queried_packages:
                 self._queried_packages.add(cache_key)
