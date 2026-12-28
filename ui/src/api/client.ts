@@ -271,6 +271,8 @@ export interface PendingApprovalItem {
   repo: string;
   runId?: string | null;
   targetPackage: string;
+  displayTitle?: string | null;
+  filePath?: string | null;
   currentVersion: string;
   proposedVersion: string;
   action: string;

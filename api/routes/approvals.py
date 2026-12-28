@@ -43,6 +43,11 @@ from vulnflow.core.approval_tokens import (
     verify_email_action_token,
 )
 from vulnflow.core.coupling import coupled_cluster_details
+from vulnflow.core.sast_catalog import (
+    describe_sast_rule,
+    extract_sast_file_location,
+    infer_ecosystem_from_path,
+)
 from vulnflow.core.sso_auth import (
     AuthenticatedUser,
     SSOConfig,
@@ -55,7 +60,11 @@ from vulnflow.orchestrator.approval import global_approval_gate, load_run_state
 from vulnflow.orchestrator.graph import run_workflow
 from vulnflow.reporting.markdown import write_markdown_report
 from vulnflow.store.run_store import default_run_store
-from vulnflow.store.supabase_store import SupabaseStore, SupabaseStoreError
+from vulnflow.store.supabase_store import (
+    SupabaseStore,
+    SupabaseStoreError,
+    configured_approver_groups,
+)
 
 logger = logging.getLogger("vulnflow.api.approvals")
 
@@ -64,8 +73,15 @@ def _infer_approval_ecosystem(
     target_package: Any = None,
     root_cause_id: Any = None,
     fallback_ecosystem: Any = None,
+    *,
+    file_path: Optional[str] = None,
 ) -> str:
     """Normalize an approval item's package ecosystem for UI filtering."""
+    path_eco = infer_ecosystem_from_path(
+        file_path or extract_sast_file_location(root_cause_id=str(root_cause_id or ""))
+    )
+    if path_eco:
+        return path_eco
     for candidate in (target_package or "", root_cause_id or ""):
         text = str(candidate).strip().lower()
         if not text:
@@ -102,6 +118,44 @@ def _infer_approval_ecosystem(
     if norm in {"nuget", "dotnet"}:
         return "nuget"
     return norm or "other"
+
+
+def _format_sast_display(
+    *,
+    target_package: str,
+    action: str,
+    current_version: str,
+    proposed_version: str,
+    root_cause_id: Optional[str] = None,
+    rationale: Optional[str] = None,
+    reason: Optional[str] = None,
+    evidence: Optional[list[dict[str, Any]]] = None,
+    findings: Optional[list[dict[str, Any]]] = None,
+) -> tuple[Optional[str], Optional[str], str, str, str]:
+    """Return human-readable (display_title, file_path, current_ver, proposed_ver, rationale) for SAST plans."""
+    is_sast = action.upper() == "CODE_FIX" or target_package.lower().startswith("sast:")
+    if not is_sast:
+        return None, None, current_version, proposed_version, rationale or ""
+
+    info = describe_sast_rule(target_package)
+    loc_evidence = list(evidence or [])
+    for finding in findings or []:
+        if isinstance(finding, dict) and isinstance(finding.get("location"), dict):
+            loc_evidence.append(finding["location"])
+    loc = extract_sast_file_location(
+        root_cause_id=root_cause_id,
+        rationale=rationale,
+        reason=reason,
+        evidence=loc_evidence,
+    )
+    eff_current = loc if (loc and current_version in {"", "unknown", "0.0.0", "source"}) else current_version
+    eff_proposed = "code patch" if proposed_version in {"", "N/A"} else proposed_version
+    eff_rationale = rationale or ""
+    if not eff_rationale or eff_rationale.startswith("Remediate static analysis finding"):
+        cwe_note = f" ({info['cwe']})" if info["cwe"] else ""
+        loc_note = f" at {loc}" if loc else ""
+        eff_rationale = f"{info['title']}{cwe_note}{loc_note} — {info['description']}"
+    return info["title"], loc, eff_current, eff_proposed, eff_rationale
 
 
 def _created_at_sort_key(value: Any) -> float:
@@ -448,24 +502,39 @@ def _pending_from_saved_runs(
             )
             patch_diff = str((patches.get(plan_id) or {}).get("diff") or "")
             target_pkg = plan.get("target_package") or plan.get("root_cause_id") or "unknown"
+            act_str = str(plan.get("action") or "unknown").upper()
+            disp_title, sast_loc, eff_cur, eff_prop, eff_rat = _format_sast_display(
+                target_package=target_pkg,
+                action=act_str,
+                current_version=current_version,
+                proposed_version=plan.get("target_version") or "N/A",
+                root_cause_id=plan.get("root_cause_id"),
+                rationale=str(plan.get("rationale") or ""),
+                reason=str(reason or ""),
+                evidence=evidence if isinstance(evidence, list) else None,
+                findings=linked_findings,
+            )
             pending.append(
                 PendingApprovalResponse(
                     id=plan_id,
                     repo=repo,
                     target_package=target_pkg,
-                    current_version=current_version,
-                    proposed_version=plan.get("target_version") or "N/A",
-                    action=str(plan.get("action") or "unknown").upper(),
+                    display_title=disp_title,
+                    file_path=sast_loc,
+                    current_version=eff_cur,
+                    proposed_version=eff_prop,
+                    action=act_str,
                     risk_tier=str(plan.get("risk_tier") or "review").upper(),
                     ecosystem=_infer_approval_ecosystem(
                         target_pkg,
                         plan.get("root_cause_id"),
                         snapshot.get("ecosystem"),
+                        file_path=sast_loc,
                     ),
                     reason=reason or "Requires human security review.",
-                    rationale=str(plan.get("rationale") or ""),
+                    rationale=eff_rat,
                     diff=patch_diff or evidence_diff,
-                    required_groups=["security"],
+                    required_groups=configured_approver_groups(),
                     created_at=_created_at_iso(run.get("created_at")),
                 )
             )
@@ -594,25 +663,38 @@ def get_approval_queue(
                 or record.get("root_cause_id")
                 or "unknown"
             )
+            act_str = str(record.get("action", "BUMP")).upper()
+            disp_title, sast_loc, eff_cur, eff_prop, eff_rat = _format_sast_display(
+                target_package=target_pkg,
+                action=act_str,
+                current_version=record.get("current_version") or "unknown",
+                proposed_version=record.get("target_version") or "N/A",
+                root_cause_id=record.get("root_cause_id"),
+                rationale=record.get("rationale") or "",
+                reason=record.get("policy_reason") or "",
+            )
             pending.append(
                 PendingApprovalResponse(
                     id=str(plan_id),
                     approval_request_id=record.get("approval_request_id"),
                     repo=repo,
                     target_package=target_pkg,
-                    current_version=record.get("current_version") or "unknown",
-                    proposed_version=record.get("target_version") or "N/A",
-                    action=str(record.get("action", "BUMP")).upper(),
+                    display_title=disp_title,
+                    file_path=sast_loc,
+                    current_version=eff_cur,
+                    proposed_version=eff_prop,
+                    action=act_str,
                     risk_tier=str(record.get("risk_tier", "REVIEW")).upper(),
                     ecosystem=_infer_approval_ecosystem(
                         target_pkg,
                         record.get("root_cause_id"),
                         record.get("ecosystem"),
+                        file_path=sast_loc,
                     ),
                     reason=record.get("policy_reason") or "Requires human security review.",
-                    rationale=record.get("rationale") or "",
+                    rationale=eff_rat,
                     diff=record.get("diff") or "",
-                    required_groups=record.get("required_groups") or [],
+                    required_groups=record.get("required_groups") or configured_approver_groups(),
                     satisfied_groups=record.get("satisfied_groups") or [],
                     created_at=record.get("created_at"),
                 )
@@ -767,6 +849,16 @@ def get_approval_summary(
                 or record.get("root_cause_id")
                 or "unknown"
             )
+            act_str = str(record.get("action") or "BUMP").upper()
+            disp_title, sast_loc, eff_cur, eff_prop, _eff_rat = _format_sast_display(
+                target_package=target_pkg,
+                action=act_str,
+                current_version=record.get("current_version") or "unknown",
+                proposed_version=record.get("target_version") or "N/A",
+                root_cause_id=record.get("root_cause_id"),
+                rationale=record.get("rationale") or "",
+                reason=record.get("policy_reason") or "",
+            )
             items.append(
                 PendingApprovalSummaryItem(
                     id=str(plan_id),
@@ -774,16 +866,19 @@ def get_approval_summary(
                     repo=repo,
                     run_id=record.get("run_id"),
                     target_package=target_pkg,
-                    current_version=record.get("current_version") or "unknown",
-                    proposed_version=record.get("target_version") or "N/A",
-                    action=str(record.get("action") or "BUMP").upper(),
+                    display_title=disp_title,
+                    file_path=sast_loc,
+                    current_version=eff_cur,
+                    proposed_version=eff_prop,
+                    action=act_str,
                     risk_tier=str(record.get("risk_tier") or "REVIEW").upper(),
                     ecosystem=_infer_approval_ecosystem(
                         target_pkg,
                         record.get("root_cause_id"),
                         record.get("ecosystem"),
+                        file_path=sast_loc,
                     ),
-                    required_groups=record.get("required_groups") or [],
+                    required_groups=record.get("required_groups") or configured_approver_groups(),
                     satisfied_groups=record.get("satisfied_groups") or [],
                     created_at=record.get("created_at"),
                 )
@@ -801,6 +896,8 @@ def get_approval_summary(
             approval_request_id=plan.approval_request_id,
             repo=plan.repo,
             target_package=plan.target_package,
+            display_title=plan.display_title,
+            file_path=plan.file_path,
             current_version=plan.current_version,
             proposed_version=plan.proposed_version,
             action=plan.action,
@@ -836,6 +933,15 @@ def get_approval_detail(
             detail = store.get_approval_detail(plan_id, repo_path=repo_path)
             if detail:
                 target_pkg = str(detail.get("targetPackage") or "unknown")
+                act_str = str(detail.get("action") or "BUMP").upper()
+                disp_title, sast_loc, eff_cur, eff_prop, eff_rat = _format_sast_display(
+                    target_package=target_pkg,
+                    action=act_str,
+                    current_version=str(detail.get("currentVersion") or "unknown"),
+                    proposed_version=str(detail.get("proposedVersion") or "N/A"),
+                    rationale=str(detail.get("rationale") or ""),
+                    reason=str(detail.get("reason") or ""),
+                )
                 decisions = [
                     ApprovalDecisionHistoryItem(
                         reviewer=str(d.get("reviewer") or ""),
@@ -853,20 +959,23 @@ def get_approval_detail(
                     repo=str(detail.get("repo") or repo_path or "workspace"),
                     run_id=detail.get("runId"),
                     target_package=target_pkg,
-                    current_version=str(detail.get("currentVersion") or "unknown"),
-                    proposed_version=str(detail.get("proposedVersion") or "N/A"),
-                    action=str(detail.get("action") or "BUMP").upper(),
+                    display_title=disp_title,
+                    file_path=sast_loc,
+                    current_version=eff_cur,
+                    proposed_version=eff_prop,
+                    action=act_str,
                     risk_tier=str(detail.get("riskTier") or "REVIEW").upper(),
                     ecosystem=_infer_approval_ecosystem(
                         target_pkg,
                         None,
                         detail.get("ecosystem"),
+                        file_path=sast_loc,
                     ),
                     reason=str(detail.get("reason") or "Requires human security review."),
-                    rationale=str(detail.get("rationale") or ""),
+                    rationale=eff_rat,
                     diff=str(detail.get("diff") or ""),
                     status=str(detail.get("status") or "pending"),
-                    required_groups=detail.get("requiredGroups") or [],
+                    required_groups=detail.get("requiredGroups") or configured_approver_groups(),
                     satisfied_groups=detail.get("satisfiedGroups") or [],
                     decisions=decisions,
                     created_at=detail.get("createdAt"),

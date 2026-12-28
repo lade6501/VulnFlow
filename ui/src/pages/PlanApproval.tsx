@@ -344,7 +344,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
     }
 
     const rep = fallbackPlan ?? sortedPlans.find((pl) => planIds.includes(pl.id));
-    const outstandingGroups = (rep?.requiredGroups || ['security']).filter(
+    const outstandingGroups = (rep?.requiredGroups || ['security', 'developer']).filter(
       (group) => !(rep?.satisfiedGroups || []).includes(group),
     );
     const reviewerGroup = (rep ? selectedGroups[rep.id] : undefined) || outstandingGroups[0] || 'security';
@@ -403,7 +403,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
       return;
     }
 
-    const outstandingGroups = (plan.requiredGroups || ['security']).filter(
+    const outstandingGroups = (plan.requiredGroups || ['security', 'developer']).filter(
       (group) => !(plan.satisfiedGroups || []).includes(group),
     );
     const reviewerGroup = selectedGroups[plan.id] || outstandingGroups[0] || 'security';
@@ -774,6 +774,13 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
             const sharedDependencies = detail?.sharedDependencies ?? p.sharedDependencies ?? [];
             const coupledReason = detail?.coupledReason ?? p.coupledReason;
 
+            const effectiveDisplayTitle = detail?.displayTitle ?? p.displayTitle;
+            const effectiveFilePath = detail?.filePath ?? p.filePath;
+            const isCodeFix = p.action === 'CODE_FIX' || p.targetPackage.toLowerCase().startsWith('sast:');
+            const approverGroups = p.requiredGroups && p.requiredGroups.length > 0
+              ? p.requiredGroups
+              : ['security', 'developer'];
+
             return (
               <article
                 key={p.approvalRequestId ?? `${p.repo}:${p.id}`}
@@ -799,11 +806,18 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                           Coupled (+{coupledPlanIds.length})
                         </span>
                       )}
-                      <h3 className="panel-title font-mono wrap-anywhere">
-                        {p.targetPackage}
+                      <h3 className={`panel-title wrap-anywhere ${effectiveDisplayTitle ? 'font-sans' : 'font-mono'}`}>
+                        {effectiveDisplayTitle || p.targetPackage}
                       </h3>
-                      <span className="panel-caption">
-                        {p.currentVersion} &rarr; {p.proposedVersion}
+                      {effectiveDisplayTitle && (
+                        <span className="status-pill font-mono text-[11px]">
+                          {p.targetPackage}
+                        </span>
+                      )}
+                      <span className="panel-caption font-mono">
+                        {isCodeFix
+                          ? (effectiveFilePath || (p.currentVersion !== 'unknown' ? p.currentVersion : 'source code'))
+                          : `${p.currentVersion} \u2192 ${p.proposedVersion}`}
                       </span>
                     </div>
                     <p className="panel-caption font-mono mt-1 wrap-anywhere">
@@ -923,20 +937,18 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
                     </div>
 
                     <div className="review-footer">
-                      {p.requiredGroups && p.requiredGroups.length > 0 && (
-                        <select
-                          aria-label={`Approver group for ${p.id}`}
-                          value={selectedGroups[p.id] || p.requiredGroups.find((group) => !(p.satisfiedGroups || []).includes(group)) || p.requiredGroups[0]}
-                          onChange={(event) => setSelectedGroups({ ...selectedGroups, [p.id]: event.target.value })}
-                          className="field-control w-auto max-w-full"
-                        >
-                          {p.requiredGroups.map((group) => (
-                            <option key={group} value={group} disabled={(p.satisfiedGroups || []).includes(group)}>
-                              {group}{(p.satisfiedGroups || []).includes(group) ? ' (approved)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                      <select
+                        aria-label={`Approver group for ${p.id}`}
+                        value={selectedGroups[p.id] || approverGroups.find((group) => !(p.satisfiedGroups || []).includes(group)) || approverGroups[0]}
+                        onChange={(event) => setSelectedGroups({ ...selectedGroups, [p.id]: event.target.value })}
+                        className="field-control w-auto max-w-full"
+                      >
+                        {approverGroups.map((group) => (
+                          <option key={group} value={group} disabled={(p.satisfiedGroups || []).includes(group)}>
+                            {group}{(p.satisfiedGroups || []).includes(group) ? ' (approved)' : ''}
+                          </option>
+                        ))}
+                      </select>
                       <div className="ml-auto flex flex-wrap gap-2">
                         <button
                           type="button"

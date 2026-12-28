@@ -48,6 +48,7 @@ from vulnflow.core.coupling import (
 from vulnflow.core.dedupe import DeduplicationEngine
 from vulnflow.core.redaction import redact_secrets
 from vulnflow.core.risk import calculate_sast_risk_tier
+from vulnflow.core.sast_catalog import describe_sast_rule
 from vulnflow.knowledge.graph.queries import find_blast_radius
 from vulnflow.mcp_servers.build_server import build_server
 from vulnflow.mcp_servers.git_server import git_server
@@ -437,7 +438,11 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                     for f_obj in findings_objs
                 ]
                 primary_file = primary_f.location.file_path if primary_f.location else "source"
+                primary_line = primary_f.location.line if primary_f.location else None
+                loc_str = f"{primary_file}:{primary_line}" if primary_line else primary_file
                 cwe_label = ", ".join(cwes) if cwes else "code security"
+                rule_desc = describe_sast_rule(rule_id, str(meta.get("message") or ""))
+                finding_msg = str(meta.get("message") or rule_desc["description"]).strip()
                 sast_plan = RemediationPlan(
                     finding_ids=[f_obj.id for f_obj in findings_objs],
                     root_cause_id=rc_id,
@@ -448,7 +453,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                         status=PolicyStatus.APPROVED.value,
                         rule_matched="sast_code_remediation_allowed",
                         reason=(
-                            f"First-party source code fix in {primary_file} ({cwe_label}); "
+                            f"{rule_desc['title']} in {loc_str} ({cwe_label}); "
                             "requires REVIEW-tier diff approval."
                         ),
                     ),
@@ -456,8 +461,8 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                     requires_approval=(sast_tier != RiskTier.AUTO),
                     evidence=sast_evidence,
                     rationale=(
-                        f"Remediate static analysis finding `{rule_id}` "
-                        f"({cwe_label}) in `{primary_file}`."
+                        f"{rule_desc['title']} ({rule_id}, {cwe_label}) at `{loc_str}` — "
+                        f"{finding_msg}"
                     ),
                 )
                 is_test_file = any(
@@ -491,7 +496,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                         "product_owner": os.getenv("VULNFLOW_PRODUCT_OWNER", "unknown"),
                         "required_approver_groups": [
                             g.strip()
-                            for g in os.getenv("VULNFLOW_APPROVER_GROUPS", "security").split(",")
+                            for g in os.getenv("VULNFLOW_APPROVER_GROUPS", "security,developer").split(",")
                             if g.strip()
                         ],
                     },
@@ -580,7 +585,7 @@ def plan_node(state: VulnFlowState) -> VulnFlowState:
                 "required_approver_groups": [
                     group_name.strip()
                     for group_name in os.getenv(
-                        "VULNFLOW_APPROVER_GROUPS", "security"
+                        "VULNFLOW_APPROVER_GROUPS", "security,developer"
                     ).split(",")
                     if group_name.strip()
                 ],

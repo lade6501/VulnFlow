@@ -410,6 +410,82 @@ def test_report_builder_separates_sast_from_dependency_labels(tmp_path: Path) ->
     assert not any(c.campaign_id == "CAMP-DEPS-01" for c in report.remediation_campaigns)
 
 
+def test_approval_api_formats_sast_titles_ecosystem_and_developer_group(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from api.routes import approvals as approvals_route
+    from vulnflow.contracts.finding import FindingType, LocationInfo, SeverityLevel
+    from vulnflow.contracts.remediation_plan import PolicyResult, RiskTier
+    from vulnflow.contracts.state import VulnFlowState
+    from vulnflow.store.supabase_store import SupabaseStore
+
+    monkeypatch.setenv("VULNFLOW_ALLOWED_REPO_ROOTS", str(tmp_path))
+    monkeypatch.delenv("VULNFLOW_APPROVER_GROUPS", raising=False)
+    monkeypatch.setattr(SupabaseStore, "from_env", classmethod(lambda cls: None))
+
+    sast_f = Finding(
+        id="FND-S104",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo=str(tmp_path),
+        package="sast:ruff.S104",
+        version="0.0.0",
+        cve=["CWE-605"],
+        severity=SeverityLevel.MEDIUM,
+        location=LocationInfo(file_path="app.py", line=8),
+        metadata={"rule_id": "ruff.S104", "cwe": ["CWE-605"], "message": "Possible binding to all interfaces"},
+    )
+    plan = RemediationPlan(
+        id="PLAN-S104-UI",
+        finding_ids=["FND-S104"],
+        root_cause_id="SAST-app.py:ruff.S104",
+        action=RemediationAction.CODE_FIX,
+        target_package="sast:ruff.S104",
+        policy_result=PolicyResult(
+            status="approved",
+            rule_matched="sast_code_remediation_allowed",
+            reason="Hardcoded Bind to All Interfaces (0.0.0.0) in app.py:8; requires REVIEW-tier diff approval.",
+        ),
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+        rationale="Remediate static analysis finding `ruff.S104` (CWE-605) in `app.py`.",
+    )
+    state = VulnFlowState(
+        run_id="RUN-UI-SAST",
+        repo_path=str(tmp_path),
+        ecosystem="npm",
+        terminal_status="pending_approval",
+        findings=[sast_f],
+        plans=[plan],
+        pending_approval_plans=[plan],
+    )
+    monkeypatch.setattr(
+        approvals_route.default_run_store,
+        "list_runs",
+        lambda limit=500, include_evidence=True: [
+            {
+                "run_id": state.run_id,
+                "repo_path": str(tmp_path),
+                "terminal_status": "pending_approval",
+                "created_at": "2026-12-28T17:00:00Z",
+                "evidence_snapshot": state.to_dict(),
+            }
+        ],
+    )
+    monkeypatch.setattr(approvals_route, "_is_pending_locally", lambda _pid, _rp: True)
+
+    queue = approvals_route.get_approval_queue(repo_path=str(tmp_path))
+    assert len(queue.plans) == 1
+    item = queue.plans[0]
+    assert item.display_title == "Hardcoded Bind to All Interfaces (0.0.0.0)"
+    assert item.file_path == "app.py:8"
+    assert item.ecosystem == "python"
+    assert item.proposed_version == "code patch"
+    assert item.required_groups == ["security", "developer"]
+    assert "Binds a network socket to 0.0.0.0" in item.rationale
+
+
 def test_eval_sast_sqli_autofix_scenario(tmp_path: Path) -> None:
     scenario_path = Path(__file__).resolve().parents[2] / "evals" / "scenarios" / "sast-sqli-autofix.yaml"
     scenario = _load_yaml_file(scenario_path)

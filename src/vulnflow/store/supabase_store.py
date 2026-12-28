@@ -188,9 +188,9 @@ def plan_fingerprint(plan: RemediationPlan) -> str:
 
 def configured_approver_groups() -> list[str]:
     """Return the ordered groups required to approve a review-tier plan."""
-    raw = os.getenv("VULNFLOW_APPROVER_GROUPS", "security")
+    raw = os.getenv("VULNFLOW_APPROVER_GROUPS", "security,developer")
     groups = [group.strip().lower() for group in raw.split(",") if group.strip()]
-    return list(dict.fromkeys(groups)) or ["security"]
+    return list(dict.fromkeys(groups)) or ["security", "developer"]
 
 
 class SupabaseStore:

@@ -60,6 +60,8 @@ class PendingApprovalResponse(ApprovalApiModel):
     approval_request_id: str | None = Field(default=None, alias="approvalRequestId")
     repo: str
     target_package: str = Field(alias="targetPackage")
+    display_title: str | None = Field(default=None, alias="displayTitle")
+    file_path: str | None = Field(default=None, alias="filePath")
     current_version: str = Field(alias="currentVersion")
     proposed_version: str = Field(alias="proposedVersion")
     action: str
@@ -92,6 +94,8 @@ class PendingApprovalSummaryItem(ApprovalApiModel):
     repo: str
     run_id: str | None = Field(default=None, alias="runId")
     target_package: str = Field(alias="targetPackage")
+    display_title: str | None = Field(default=None, alias="displayTitle")
+    file_path: str | None = Field(default=None, alias="filePath")
     current_version: str = Field(alias="currentVersion")
     proposed_version: str = Field(alias="proposedVersion")
     action: str
