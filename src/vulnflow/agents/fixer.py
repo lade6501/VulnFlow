@@ -851,15 +851,18 @@ class FixerAgent:
                 messages=messages,
                 response_schema=CodeRefactorProposal,
                 temperature=0.0,
-                max_tokens=1200,
+                max_tokens=2500,
                 max_retries=1,
             )
             proposal = response.structured_data
-            if (
-                not isinstance(proposal, CodeRefactorProposal)
-                or proposal.old_code not in content
-                or proposal.old_code == proposal.new_code
-            ):
+            if not isinstance(proposal, CodeRefactorProposal):
+                logger.warning("Rejected SAST LLM patch for %s: invalid structured proposal", rel_path)
+                return None
+            if proposal.old_code not in content or proposal.old_code == proposal.new_code:
+                logger.warning(
+                    "Rejected SAST LLM patch for %s: old_code did not match target file",
+                    rel_path,
+                )
                 return None
 
             candidate = content.replace(proposal.old_code, proposal.new_code, 1)

@@ -493,3 +493,49 @@ def test_eval_sast_sqli_autofix_scenario(tmp_path: Path) -> None:
         result = _run_workflow_scenario(scenario, tmp_path, enable_llm=False)
     assert result.passed is True, f"Checks failed: {result.checks} ({result.details})"
     assert result.fixes_verified == 1
+
+
+def test_fix_checkout_skips_unpatched_sast_plans_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vulnflow.contracts.remediation_plan import RiskTier
+    from vulnflow.contracts.state import VulnFlowState
+    from vulnflow.orchestrator import nodes as orch_nodes
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("x = eval(input())\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@vulnflow.dev"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    sast_plan = RemediationPlan(
+        id="PLAN-SAST-RETRY",
+        finding_ids=["FND-SAST-1"],
+        root_cause_id="SAST-app.py:builtin.code_eval",
+        target_package="sast:builtin.code_eval",
+        target_version=None,
+        action=RemediationAction.CODE_FIX,
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+    )
+    state = VulnFlowState(
+        run_id="RUN-SAST-RETRY",
+        repo_path=str(repo_dir),
+        ecosystem="pip",
+        retry_count=1,
+        approved_plans=[sast_plan],
+        patches=[],
+    )
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        orch_nodes.default_fixer_agent,
+        "remediate_sast_finding",
+        lambda **kw: calls.append(kw["plan"].id) or None,
+    )
+    out = orch_nodes.fix_node(state)
+    assert calls == []
+    assert out.patches == []

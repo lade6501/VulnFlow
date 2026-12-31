@@ -1614,12 +1614,24 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 git_server.git_checkout(base_branch, worktree)
 
         # SAST / code-level security remediation plans
+        prior_patched_plan_ids = {
+            str(pt.get("plan_id"))
+            for pt in (state.patches or [])
+            if isinstance(pt, dict) and pt.get("plan_id")
+        }
         sast_fix_started = time.monotonic()
         try:
             sast_llm_budget_s = float(os.getenv("VULNFLOW_SAST_LLM_BUDGET_SECONDS", "240"))
         except ValueError:
             sast_llm_budget_s = 240.0
         for p in code_fix_plans:
+            if state.retry_count > 0 and p.id not in prior_patched_plan_ids:
+                logger.info(
+                    "Skipping SAST code_fix plan %s on retry %d (no patch produced on initial pass)",
+                    p.id,
+                    state.retry_count,
+                )
+                continue
             branch_name = (
                 p.branch_name
                 or (derive_branch_name(p.plan_key, p.root_cause_id) if p.plan_key else "")
