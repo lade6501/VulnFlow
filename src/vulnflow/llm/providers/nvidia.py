@@ -56,6 +56,7 @@ class NvidiaProvider(LLMClient):
         temperature: float = 0.0,
         max_tokens: Optional[int] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        response_format: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> LLMResponse:
         start_time = time.time()
@@ -77,7 +78,10 @@ class NvidiaProvider(LLMClient):
             payload_dict["max_tokens"] = max_tokens
         if tools:
             payload_dict["tools"] = tools
+        if response_format:
+            payload_dict["response_format"] = response_format
 
+        structured_mode = bool(kwargs.pop("_structured_mode", False))
         for k, v in kwargs.items():
             if not k.startswith("_"):
                 payload_dict[k] = v
@@ -135,8 +139,9 @@ class NvidiaProvider(LLMClient):
         msg = choice.get("message", {})
         usage_dict = res_data.get("usage", {})
 
-        # Handle text content or reasoning content (e.g. reasoning/thinking models)
-        content = msg.get("content") or msg.get("reasoning_content") or ""
+        # Handle text content or reasoning content (e.g. reasoning/thinking models).
+        # For structured JSON calls, do not fall back to raw reasoning prose.
+        content = msg.get("content") or ("" if structured_mode else (msg.get("reasoning_content") or ""))
 
         usage = LLMUsage(
             prompt_tokens=usage_dict.get("prompt_tokens", 0),

@@ -408,3 +408,66 @@ def test_copilot_auto_detects_run_id_and_includes_compact_failure_diagnostics() 
     assert "CVE-2024-47764" in prompt_body
     assert '"remaining_findings_count": 450' in prompt_body
     assert "FND-449" not in prompt_body
+
+
+def test_structured_complete_disables_nemotron_thinking_and_scales_max_tokens() -> None:
+    """structured_complete auto-disables Nemotron thinking and scales max_tokens on length truncation."""
+    from pydantic import BaseModel
+
+    from vulnflow.llm.providers.nvidia import NvidiaProvider
+
+    class _SimpleOut(BaseModel):
+        answer: str
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 60.0) -> Any:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))
+        captured_payloads.append(body)
+        if len(captured_payloads) == 1:
+            raw_resp = {
+                "choices": [{
+                    "message": {"content": None, "reasoning_content": "thinking too long..."},
+                    "finish_reason": "length",
+                }]
+            }
+        else:
+            raw_resp = {
+                "choices": [{
+                    "message": {"content": '{"answer": "ok"}'},
+                    "finish_reason": "stop",
+                }]
+            }
+
+        class _Resp:
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *_a: Any) -> bool:
+                return False
+
+            def getcode(self) -> int:
+                return 200
+
+            def read(self) -> bytes:
+                return json.dumps(raw_resp).encode("utf-8")
+
+        return _Resp()
+
+    client = NvidiaProvider(api_key="test-key", max_retries=0)
+    with patch("vulnflow.llm.providers.nvidia.urllib.request.urlopen", side_effect=_fake_urlopen):
+        res = client.structured_complete(
+            messages=[LLMMessage(role="user", content="Say ok")],
+            response_schema=_SimpleOut,
+            max_tokens=1000,
+            max_retries=1,
+        )
+
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_payloads[0]["stream"] is False
+    assert captured_payloads[0]["max_tokens"] == 1000
+    assert captured_payloads[1]["max_tokens"] == 2000
+    assert isinstance(res.structured_data, _SimpleOut)
+    assert res.structured_data.answer == "ok"

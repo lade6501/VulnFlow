@@ -453,3 +453,80 @@ def test_fixer_remediates_sast_finding_via_codemod_and_llm_fallback(tmp_path: Pa
     assert res_xss is not None
     assert res_xss["type"] == "sast_code_fix"
     assert "el.textContent = name;" in view_file.read_text(encoding="utf-8")
+
+
+def test_fixer_remediate_sast_rejects_s603_regression_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SAST LLM pre-check catches Ruff S602->S603 regressions before commit and retries once."""
+    import shutil
+
+    from vulnflow.agents.fixer import FixerAgent
+    from vulnflow.mcp_servers import code_server as cs_mod
+
+    if not cs_mod._find_tool_binary("ruff"):
+        pytest.skip("ruff binary unavailable in test environment")
+
+    subprocess.run(["git", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@vulnflow.dev"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(tmp_path), check=True, capture_output=True)
+    cmd_file = tmp_path / "cmd.py"
+    cmd_file.write_text(
+        "import subprocess\n"
+        "def run_cmd(cmd: str) -> bytes:\n"
+        "    return subprocess.check_output(cmd, shell=True)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), check=True, capture_output=True)
+    subprocess.run(["git", "branch", "vulnflow/fix-s602"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    # First proposal swaps shell=True -> cmd.split() (triggers Ruff S603); second uses allowlist.
+    class _TwoStepLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__(default_model="mock-sast")
+            self.calls = 0
+
+        def get_provider_name(self) -> str:
+            return "mock"
+
+        def complete(self, messages: Any, **_kw: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                payload = {
+                    "symbol": "run_cmd",
+                    "old_code": "    return subprocess.check_output(cmd, shell=True)",
+                    "new_code": "    return subprocess.check_output(cmd.split())",
+                    "rationale": "Avoid shell=True.",
+                }
+            else:
+                payload = {
+                    "symbol": "run_cmd",
+                    "old_code": "    return subprocess.check_output(cmd, shell=True)",
+                    "new_code": (
+                        "    if cmd == 'date':\n"
+                        "        return subprocess.check_output(['/bin/date'])\n"
+                        "    raise ValueError('Disallowed command')"
+                    ),
+                    "rationale": "Use explicit command allowlist with full-path literal args.",
+                }
+            return LLMResponse(content=json.dumps(payload), model="mock-sast", provider="mock")
+
+    del shutil
+    monkeypatch.setattr(cs_mod.code_server, "apply_builtin_codemods", lambda *_a, **_kw: {"status": "unchanged"})
+    monkeypatch.setattr(cs_mod.code_server, "run_semgrep_autofix", lambda *_a, **_kw: {"status": "unchanged"})
+    monkeypatch.setattr(cs_mod.code_server, "run_ruff_fix", lambda *_a, **_kw: {"status": "unchanged"})
+
+    llm = _TwoStepLLM()
+    plan = RemediationPlan(
+        id="PLAN-S602",
+        finding_ids=["FND-S602"],
+        root_cause_id="SAST-cmd.py:ruff.S602",
+        action=RemediationAction.CODE_FIX,
+        target_package="sast:ruff.S602",
+        evidence=[{"file_path": "cmd.py", "line": 3, "cwe": ["CWE-78"], "rule_id": "ruff.S602"}],
+    )
+    res = FixerAgent(llm_client=llm).remediate_sast_finding(plan, tmp_path, branch="vulnflow/fix-s602")
+    assert res is not None
+    assert llm.calls == 2
+    updated = cmd_file.read_text(encoding="utf-8")
+    assert "['/bin/date']" in updated
+    assert cs_mod.code_server.check_python_sast_rules("cmd.py", updated) == []

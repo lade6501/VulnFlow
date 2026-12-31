@@ -731,6 +731,51 @@ class CodeServer:
         cmd = [ruff_bin, "check", "--fix", "--select", select, "--no-cache", *safe_targets]
         return self._run_codemod_command(repo_root, cmd, tool_name="ruff", allow_nonzero_unchanged=True)
 
+    def check_python_sast_rules(
+        self,
+        file_path: str,
+        content: str,
+        *,
+        select: str = "S",
+    ) -> List[str]:
+        """Return Ruff security rule codes (e.g. ['S602', 'S603']) triggered by in-memory Python source."""
+        if Path(file_path).suffix.lower() not in {".py", ".pyw"}:
+            return []
+        ruff_bin = _find_tool_binary("ruff")
+        if not ruff_bin or not _RULE_PATTERN_RE.fullmatch(select):
+            return []
+        try:
+            proc = subprocess.run(
+                [
+                    ruff_bin,
+                    "check",
+                    "--select",
+                    select,
+                    "--output-format",
+                    "json",
+                    "--no-cache",
+                    "--stdin-filename",
+                    file_path,
+                    "-",
+                ],
+                input=content,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            raw = (proc.stdout or "").strip()
+            if not raw.startswith("["):
+                return []
+            items = json.loads(raw)
+            return [
+                str(item["code"]).upper()
+                for item in items
+                if isinstance(item, dict) and item.get("code")
+            ]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+
     def run_jscodeshift(
         self,
         repo_dir: str,
