@@ -539,3 +539,162 @@ def test_fix_checkout_skips_unpatched_sast_plans_on_retry(
     out = orch_nodes.fix_node(state)
     assert calls == []
     assert out.patches == []
+
+
+def test_verifier_ignores_line_shifted_preexisting_sast_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting lines above an unrelated SAST finding must not trigger a false-positive new_finding."""
+    from vulnflow.agents.verifier import VerifierAgent, scan_server
+    from vulnflow.contracts.finding import Finding, FindingType, LocationInfo, SeverityLevel
+    from vulnflow.contracts.remediation_plan import RiskTier
+
+    f_sqli = Finding(
+        id="FND-SAST-SQLI",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo="workspace",
+        package="sast:ruff.S608",
+        version="0.0.0",
+        cve=["CWE-89"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.py", line=151),
+        metadata={"rule_id": "ruff.S608"},
+    )
+    f_exec_before = Finding(
+        id="FND-SAST-EXEC-159",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo="workspace",
+        package="sast:ruff.S102",
+        version="0.0.0",
+        cve=["CWE-94"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.py", line=159),
+        metadata={"rule_id": "ruff.S102"},
+    )
+    f_exec_shifted = Finding(
+        id="FND-SAST-EXEC-157",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo="workspace",
+        package="sast:ruff.S102",
+        version="0.0.0",
+        cve=["CWE-94"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.py", line=157),
+        metadata={"rule_id": "ruff.S102"},
+    )
+    plan = RemediationPlan(
+        id="PLAN-SQLI-SHIFT",
+        finding_ids=[f_sqli.id],
+        root_cause_id="SAST-app.py:ruff.S608",
+        target_package="sast:ruff.S608",
+        action=RemediationAction.CODE_FIX,
+        risk_tier=RiskTier.REVIEW,
+        requires_approval=True,
+    )
+    baseline_scan = {
+        "executed": True,
+        "complete": True,
+        "revision": "base123",
+        "findings": [f_sqli.to_dict(), f_exec_before.to_dict()],
+    }
+    monkeypatch.setattr(
+        scan_server,
+        "scan_verify",
+        lambda **_kw: {
+            "executed": True,
+            "complete": True,
+            "revision": "head456",
+            "findings": [f_exec_shifted.to_dict()],
+            "dependencies": [],
+        },
+    )
+
+    res = VerifierAgent().verify_remediation(
+        repo_path=str(tmp_path),
+        plans=[plan],
+        before_findings=[f_sqli],
+        test_results=[{"branch": "vulnflow/fix-sqli", "revision": "head456", "build_clean": True, "passed": True}],
+        scanner="auto",
+        branch="vulnflow/fix-sqli",
+        baseline_scan=baseline_scan,
+    )
+    assert res.verified is True
+    assert res.new_finding_ids == []
+
+    # A newly introduced extra finding of the same shifted rule still fails verification.
+    f_exec_new = Finding(
+        id="FND-SAST-EXEC-210",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo="workspace",
+        package="sast:ruff.S102",
+        version="0.0.0",
+        cve=["CWE-94"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.py", line=210),
+        metadata={"rule_id": "ruff.S102"},
+    )
+    monkeypatch.setattr(
+        scan_server,
+        "scan_verify",
+        lambda **_kw: {
+            "executed": True,
+            "complete": True,
+            "revision": "head456",
+            "findings": [f_exec_shifted.to_dict(), f_exec_new.to_dict()],
+            "dependencies": [],
+        },
+    )
+    res_extra = VerifierAgent().verify_remediation(
+        repo_path=str(tmp_path),
+        plans=[plan],
+        before_findings=[f_sqli],
+        test_results=[{"branch": "vulnflow/fix-sqli", "revision": "head456", "build_clean": True, "passed": True}],
+        scanner="auto",
+        branch="vulnflow/fix-sqli",
+        baseline_scan=baseline_scan,
+    )
+    assert res_extra.verified is False
+    assert res_extra.new_finding_ids == ["FND-SAST-EXEC-210"]
+
+    # An unfixed target finding that merely shifted lines still fails verification.
+    f_sqli_shifted = Finding(
+        id="FND-SAST-SQLI-153",
+        type=FindingType.SAST,
+        scanner="ruff",
+        repo="workspace",
+        package="sast:ruff.S608",
+        version="0.0.0",
+        cve=["CWE-89"],
+        severity=SeverityLevel.HIGH,
+        location=LocationInfo(file_path="app.py", line=153),
+        metadata={"rule_id": "ruff.S608"},
+    )
+    monkeypatch.setattr(
+        scan_server,
+        "scan_verify",
+        lambda **_kw: {
+            "executed": True,
+            "complete": True,
+            "revision": "head456",
+            "findings": [f_sqli_shifted.to_dict(), f_exec_shifted.to_dict()],
+            "dependencies": [],
+        },
+    )
+    res_unfixed_shifted = VerifierAgent().verify_remediation(
+        repo_path=str(tmp_path),
+        plans=[plan],
+        before_findings=[f_sqli],
+        test_results=[{"branch": "vulnflow/fix-sqli", "revision": "head456", "build_clean": True, "passed": True}],
+        scanner="auto",
+        branch="vulnflow/fix-sqli",
+        baseline_scan=baseline_scan,
+    )
+    assert res_unfixed_shifted.verified is False
+    assert "FND-SAST-SQLI" in (res_unfixed_shifted.remaining_finding_ids or [])
+    assert res_unfixed_shifted.resolved_finding_ids == []
+    assert "approved finding(s) still present" in res_unfixed_shifted.details
+    assert res.resolved_finding_ids == [f_sqli.id]
