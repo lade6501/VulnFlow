@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -78,6 +79,17 @@ class VerifierAgent:
             }
             if baseline_scan and baseline_scan.get("dependency_targets"):
                 finding_types.add("vuln")
+            has_code_edits = any(
+                getattr(p.action, "value", str(p.action)) == "code_fix"
+                or any(
+                    isinstance(ev, dict)
+                    and ev.get("type") in {"code_refactor", "deterministic_codemod", "sast_code_fix", "supervisor_remediation"}
+                    for ev in (p.evidence or [])
+                )
+                for p in plans
+            )
+            if has_code_edits:
+                finding_types.add("sast")
             scan_result = scan_server.scan_verify(
                 repo=repo_path,
                 scanner=scanner,
@@ -106,7 +118,76 @@ class VerifierAgent:
             ]
         else:
             after_ids = after_finding_ids
+            raw_scan_findings = []
         remaining_ids = set(after_ids)
+
+        # Match untouched SAST findings whose line numbers shifted due to edits earlier in the file.
+        # Only non-targeted pre-existing findings with identical (file_path, rule_key) are paired 1:1;
+        # newly introduced findings or extra occurrences still count in new_ids, and shifted unfixed
+        # target findings still count in unresolved_targets.
+        def _sast_key(item: Dict[str, Any]) -> tuple[str, str] | None:
+            if str(item.get("type") or "").lower() != "sast":
+                return None
+            loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            fp = str(loc.get("file_path") or "").strip()
+            rule = str(meta.get("rule_id") or item.get("package") or "").strip().lower()
+            if not (fp or rule):
+                return None
+            return (fp, rule)
+
+        baseline_items = (
+            [item for item in baseline_scan.get("findings", []) if isinstance(item, dict) and item.get("id")]
+            if baseline_scan is not None
+            else [f.to_dict() for f in before_findings]
+        )
+        if scan_complete and raw_scan_findings:
+            unmatched_target_by_key: Counter[tuple[str, str]] = Counter()
+            for f_obj in before_findings:
+                if f_obj.id in target_ids and f_obj.id not in remaining_ids:
+                    f_dict = f_obj.to_dict()
+                    sk = _sast_key(f_dict)
+                    if sk is not None:
+                        unmatched_target_by_key[sk] += 1
+
+            unmatched_nontarget_baseline: dict[tuple[str, str], list[str]] = {}
+            for b_item in baseline_items:
+                bid = str(b_item.get("id") or "")
+                if not bid or bid in target_ids or bid in remaining_ids:
+                    continue
+                sk = _sast_key(b_item)
+                if sk is not None:
+                    unmatched_nontarget_baseline.setdefault(sk, []).append(bid)
+
+            remapped_remaining: set[str] = set()
+            for a_item in raw_scan_findings:
+                aid = str(a_item.get("id") or "")
+                if not aid:
+                    continue
+                if aid in baseline_ids or aid in target_ids:
+                    remapped_remaining.add(aid)
+                    continue
+                sk = _sast_key(a_item)
+                if sk is not None and unmatched_nontarget_baseline.get(sk):
+                    remapped_remaining.add(unmatched_nontarget_baseline[sk].pop(0))
+                elif sk is not None and unmatched_target_by_key.get(sk, 0) > 0:
+                    # Target finding shifted lines without actually being resolved.
+                    unmatched_target_by_key[sk] -= 1
+                    matched_tid = next(
+                        (
+                            f_obj.id
+                            for f_obj in before_findings
+                            if f_obj.id in target_ids
+                            and f_obj.id not in remapped_remaining
+                            and _sast_key(f_obj.to_dict()) == sk
+                        ),
+                        None,
+                    )
+                    remapped_remaining.add(matched_tid or aid)
+                else:
+                    remapped_remaining.add(aid)
+            remaining_ids = remapped_remaining
+
         rescan_clean = scan_complete and not remaining_ids
         unresolved_targets = target_ids & remaining_ids
         resolved_ids = sorted(target_ids - missing_targets - remaining_ids) if scan_complete and baseline_complete else []

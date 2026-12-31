@@ -531,7 +531,7 @@ class RunStore:
             repo_runs = Path(__file__).resolve().parents[3] / ".vulnflow" / "runs"
             if repo_runs != self.base_dir.resolve():
                 search_dirs.append(repo_runs)
-        search_dirs.extend([Path("../fake-vuln-repo/.vulnflow"), Path(".vulnflow")])
+        search_dirs.extend([Path("../../test-vulnflow-repo/.vulnflow"), Path("../test-vulnflow-repo/.vulnflow"), Path(".vulnflow")])
         for s_dir in search_dirs:
             if s_dir.exists():
                 for f in s_dir.glob("*.json"):
@@ -544,7 +544,7 @@ class RunStore:
                                 "run_id": r_id,
                                 "terminal_status": st_data.get("terminal_status", "pending_approval"),
                                 "exit_code": st_data.get("exit_code", 10),
-                                "repo_path": st_data.get("repo_path", "../fake-vuln-repo"),
+                                "repo_path": st_data.get("repo_path", "../../test-vulnflow-repo"),
                                 "mode": st_data.get("mode", "pr"),
                                 "ecosystem": st_data.get("ecosystem"),
                                 "findings_count": len(st_data.get("findings", [])),

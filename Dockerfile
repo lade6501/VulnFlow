@@ -35,10 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy project specification and install core + API dependencies
+# Copy project specification and install core + API dependencies (plus ruff for Python SAST/autofix)
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir .[all]
+RUN pip install --no-cache-dir .[all] ruff
 
 # Copy configuration, policies, test fixtures, and API server code
 COPY policies/ ./policies/

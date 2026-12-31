@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+from vulnflow.core.redaction import redact_secrets
+
 logger = logging.getLogger("vulnflow.mcp_servers.external")
 
 
@@ -500,8 +502,19 @@ class GitHubMCPBridge:
             or os.getenv("GH_TOKEN")
         )
         if not token:
+            logger.warning(
+                "GitHub workflow_dispatch skipped for %s/%s (%s): missing GITHUB_TOKEN",
+                owner,
+                repo,
+                workflow_id,
+            )
             return {"status": "unconfigured", "reason": "missing_github_token"}
         if not workflow_id:
+            logger.warning(
+                "GitHub workflow_dispatch skipped for %s/%s: missing workflow_id",
+                owner,
+                repo,
+            )
             return {"status": "unconfigured", "reason": "missing_workflow_id"}
 
         api_url = (
@@ -526,28 +539,61 @@ class GitHubMCPBridge:
         )
         try:
             with urllib.request.urlopen(req, timeout=10.0) as resp:
+                status_code = resp.getcode()
+                logger.info(
+                    "GitHub workflow_dispatch triggered for %s/%s workflow=%s ref=%s (HTTP %s)",
+                    owner,
+                    repo,
+                    workflow_id,
+                    ref or "main",
+                    status_code,
+                )
                 return {
                     "status": "dispatched",
-                    "status_code": resp.getcode(),
+                    "status_code": status_code,
                     "repository": f"{owner}/{repo}",
                     "workflow_id": workflow_id,
                     "ref": ref or "main",
                 }
         except urllib.error.HTTPError as exc:
-            err_msg = exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
-            logger.warning("GitHub workflow_dispatch failed (HTTP %d): %s", exc.code, err_msg)
+            err_msg = redact_secrets(
+                exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
+            ).strip()
+            logger.warning(
+                "GitHub workflow_dispatch failed for %s/%s workflow=%s ref=%s (HTTP %d): %s",
+                owner,
+                repo,
+                workflow_id,
+                ref or "main",
+                exc.code,
+                err_msg[:300],
+            )
             return {
                 "status": "failed",
                 "status_code": exc.code,
                 "error": f"HTTP {exc.code}",
+                "details": err_msg[:300] if err_msg else None,
                 "repository": f"{owner}/{repo}",
+                "workflow_id": workflow_id,
+                "ref": ref or "main",
             }
         except Exception as exc:
-            logger.warning("GitHub workflow_dispatch error: %s", exc)
+            err_msg = redact_secrets(str(exc)).strip()
+            logger.warning(
+                "GitHub workflow_dispatch error for %s/%s workflow=%s ref=%s: %s",
+                owner,
+                repo,
+                workflow_id,
+                ref or "main",
+                err_msg[:300] or exc.__class__.__name__,
+            )
             return {
                 "status": "failed",
                 "error": exc.__class__.__name__,
+                "details": err_msg[:300] if err_msg else None,
                 "repository": f"{owner}/{repo}",
+                "workflow_id": workflow_id,
+                "ref": ref or "main",
             }
 
 

@@ -328,9 +328,14 @@ def _run_workflow_scenario(
         rev = _git_rev(repo, branch)
         is_baseline = branch is None or not str(branch).startswith("vulnflow/")
         if is_baseline:
-            from vulnflow.adapters.input.trivy import TrivyAdapter
+            if scanner in {"sarif", "semgrep", "sast", "ruff"} or str(report_path).endswith(".sarif"):
+                from vulnflow.adapters.input.sarif import SARIFAdapter
 
-            baseline_findings = [f.to_dict() for f in TrivyAdapter().parse_file(report_path, repo=repo)]
+                baseline_findings = [f.to_dict() for f in SARIFAdapter(default_ecosystem=ecosystem).parse_file(report_path, repo=repo)]
+            else:
+                from vulnflow.adapters.input.trivy import TrivyAdapter
+
+                baseline_findings = [f.to_dict() for f in TrivyAdapter().parse_file(report_path, repo=repo)]
         else:
             baseline_findings = []
         return {
@@ -378,6 +383,7 @@ def _run_workflow_scenario(
         scanner=scanner,
         mode=mode,
         ecosystem=ecosystem,
+        auto_approve=bool(scenario.get("auto_approve", False)),
     )
 
     patches = [
@@ -452,6 +458,12 @@ def _run_workflow_scenario(
         )
     if "plans_count" in expected:
         checks["plans_count"] = len(final_state.plans) == int(expected["plans_count"])
+    if "action" in expected:
+        want_act = str(expected["action"]).lower()
+        checks["action"] = any(
+            (p.action.value if hasattr(p.action, "value") else str(p.action)).lower() == want_act
+            for p in final_state.plans
+        )
     if "min_dedupe_ratio" in expected:
         ratio = len(final_state.findings) / max(len(final_state.deduped_findings), 1)
         checks["min_dedupe_ratio"] = ratio >= float(expected["min_dedupe_ratio"])

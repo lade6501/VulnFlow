@@ -172,7 +172,8 @@ def get_run_report(run_id: str) -> Optional[str]:
         search_paths = [
             Path(".vulnflow/reports") / f"report_{run_id}.md",
             Path("reports") / f"report_{run_id}.md",
-            Path("../fake-vuln-repo/.vulnflow/reports") / f"report_{run_id}.md",
+            Path("../../test-vulnflow-repo/.vulnflow/reports") / f"report_{run_id}.md",
+            Path("../test-vulnflow-repo/.vulnflow/reports") / f"report_{run_id}.md",
             Path(".vulnflow") / f"report_{run_id}.md",
         ]
         for p in search_paths:

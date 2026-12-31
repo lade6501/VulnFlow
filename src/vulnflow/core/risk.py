@@ -110,6 +110,35 @@ def calculate_risk_tier(
     return RiskTier.AUTO
 
 
+def calculate_sast_risk_tier(
+    severity: Union[str, int] = "medium",
+    *,
+    cwe_list: Optional[list[str]] = None,
+    tests_passed: bool = True,
+    deterministic_codemod: bool = False,
+) -> RiskTier:
+    """
+    Deterministically compute RiskTier for source-code security remediations (SAST).
+
+    Source-code fixes (SQLi, XSS, SSRF, command injection, etc.) require human review by
+    default so engineers verify behavioral equivalence before merge.
+    """
+    if not tests_passed:
+        return RiskTier.REVIEW
+
+    sev_str = str(severity or "medium").strip().lower()
+    high_risk_cwes = {"CWE-78", "CWE-79", "CWE-89", "CWE-94", "CWE-502", "CWE-611", "CWE-918"}
+    normalized_cwes = {str(c).strip().upper() for c in (cwe_list or []) if c}
+
+    if sev_str in {"critical", "high"} or not normalized_cwes.isdisjoint(high_risk_cwes):
+        return RiskTier.REVIEW
+
+    if deterministic_codemod and sev_str in {"low", "info"}:
+        return RiskTier.AUTO
+
+    return RiskTier.REVIEW
+
+
 def enforce_stricter_tier(
     code_computed_tier: RiskTier,
     proposed_tier: Union[str, RiskTier],

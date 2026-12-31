@@ -16,6 +16,7 @@ class FindingType(str, enum.Enum):
 
     VULN = "vuln"
     SECRET = "secret"
+    SAST = "sast"
     POLICY = "policy"
     EXPIRY = "expiry"
 

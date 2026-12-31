@@ -133,7 +133,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 echo You can now run 'vulnflow' from any directory in CMD or PowerShell!
 echo Examples:
-echo   vulnflow scan --repo fake-vuln-repo --mode report
+echo   vulnflow scan --repo ../test-vulnflow-repo --mode report
 echo   vulnflow serve
 echo   vulnflow --help
 echo.

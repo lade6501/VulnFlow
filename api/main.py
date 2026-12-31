@@ -82,6 +82,23 @@ from vulnflow.contracts.approval import (
 logger = logging.getLogger("vulnflow.api")
 
 
+def _configure_vulnflow_logging() -> None:
+    """Ensure vulnflow.* INFO/WARNING logs emit even when launched via uvicorn directly."""
+    vf_logger = logging.getLogger("vulnflow")
+    if vf_logger.level == logging.NOTSET:
+        vf_logger.setLevel(logging.INFO)
+    if not vf_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        vf_logger.addHandler(handler)
+        vf_logger.propagate = False
+
+
+_configure_vulnflow_logging()
+
+
 async def _bounded_request_body(request: Any) -> bytes:
     body = bytearray()
     async for chunk in request.stream():

@@ -6,7 +6,7 @@
     or runs security scans directly from PowerShell.
 .EXAMPLE
     .\run.ps1
-    .\run.ps1 scan --repo fake-vuln-repo --mode report
+    .\run.ps1 scan --repo ../test-vulnflow-repo --mode report
     .\run.ps1 serve
     .\run.ps1 install
 #>
@@ -156,7 +156,7 @@ switch ($Action.ToLower()) {
         }
         Write-Host "`nYou can now run 'vulnflow' directly from any PowerShell or CMD terminal!" -ForegroundColor Green
         Write-Host "Examples:"
-        Write-Host "  vulnflow scan --repo fake-vuln-repo --mode report" -ForegroundColor Cyan
+        Write-Host "  vulnflow scan --repo ../test-vulnflow-repo --mode report" -ForegroundColor Cyan
         Write-Host "  vulnflow serve" -ForegroundColor Cyan
         Write-Host "  vulnflow --help`n" -ForegroundColor Cyan
         break

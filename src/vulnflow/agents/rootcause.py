@@ -64,6 +64,21 @@ class RootCauseAgent:
                 explanation=f"Hardcoded credential exposure detected in {file_path} ({desc}).",
             )
 
+        if getattr(finding, "type", None) == FindingType.SAST or str(getattr(finding, "type", "")).lower() == "sast":
+            file_path = finding.location.file_path if finding.location else "unknown file"
+            line_no = finding.location.line if finding.location else None
+            meta = getattr(finding, "metadata", {}) or {}
+            rule_id = str(meta.get("rule_id") or finding.package.replace("sast:", "") or finding.id)
+            desc = str(meta.get("message") or meta.get("rule_name") or "Source code security vulnerability")
+            loc_suffix = f":{line_no}" if line_no is not None else ""
+            return RootCauseResult(
+                root_cause_id=f"SAST-{file_path}:{rule_id}",
+                root_cause_package=f"sast:{rule_id}",
+                is_direct=True,
+                dependency_chain=[f"sast:{file_path}{loc_suffix}"],
+                explanation=f"Static analysis finding ({rule_id}) in {file_path}{loc_suffix}: {desc}.",
+            )
+
         dep_path = finding.location.dependency_path if finding.location else []
         res = find_root_cause(
             package=finding.package,

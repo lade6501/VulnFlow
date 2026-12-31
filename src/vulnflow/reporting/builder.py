@@ -1114,6 +1114,8 @@ def _policy(state: VulnFlowState) -> PolicyCompliance:
             or "UNKNOWN"
         )
         reason = redact_report_text(getattr(plan.policy_result, "reason", None)) or None
+        if not reason and getattr(plan, "action", None) == RemediationAction.CODE_FIX:
+            reason = "First-party source code fix (no new package added); requires REVIEW-tier diff approval."
         pkg_label = (
             redact_report_text(
                 plan.target_package or plan.root_cause_id.replace("PKG-", "")
@@ -1316,7 +1318,17 @@ def _build_campaigns(
 ) -> tuple[CampaignSummary, ...]:
     """Synthesize multi-package coordinated campaigns for high-level governance."""
     campaigns: list[CampaignSummary] = []
-    dep_plans = [p for p in state.plans if "secret:" not in str(p.root_cause_id)]
+    sast_plans = [
+        p
+        for p in state.plans
+        if getattr(p, "action", None) == RemediationAction.CODE_FIX
+        or "sast:" in str(p.target_package or "").lower()
+    ]
+    dep_plans = [
+        p
+        for p in state.plans
+        if "secret:" not in str(p.root_cause_id) and p not in sast_plans
+    ]
     if dep_plans:
         camp_branch = next(
             (b for b in state.created_branches if "campaign" in b),
@@ -1355,6 +1367,49 @@ def _build_campaigns(
                 plans_count=len(dep_plans),
                 cves_addressed=dep_cves,
                 status=camp_status,
+            )
+        )
+
+    if sast_plans:
+        all_f = state.deduped_findings or state.findings
+        sast_cwes = tuple(
+            sorted(
+                dict.fromkeys(
+                    c
+                    for p in sast_plans
+                    for f in all_f
+                    if f.id in p.finding_ids
+                    for c in f.cve
+                )
+            )
+        )
+        sast_pkgs = tuple(
+            sorted(
+                dict.fromkeys(
+                    p.target_package or p.root_cause_id
+                    for p in sast_plans
+                    if p.target_package or p.root_cause_id
+                )
+            )
+        )
+        sast_applied = any(
+            p.id in {patch.get("plan_id") for patch in state.patches if isinstance(patch, dict)}
+            for p in sast_plans
+        )
+        sast_pr = next(
+            (pr for pr in pr_summaries if pr.title and "source vulnerability" in pr.title.lower()),
+            None,
+        )
+        campaigns.append(
+            CampaignSummary(
+                campaign_id="CAMP-SAST-01",
+                title="Coordinated Source Code Security Fixes (SAST)",
+                branch=f"vulnflow/campaign-sast-{state.run_id[:8]}",
+                pr_url=sast_pr.pr_url if sast_pr else None,
+                packages=sast_pkgs,
+                plans_count=len(sast_plans),
+                cves_addressed=sast_cwes,
+                status="opened" if sast_pr else ("applied" if sast_applied else "prepared"),
             )
         )
 
@@ -1495,13 +1550,17 @@ def _build_approval_groups(state: VulnFlowState) -> tuple[ApprovalGroup, ...]:
             )
         )
 
-    # Group 2: Breaking major updates vs Group 3: Standard unapproved updates
+    # Group 2: SAST Code Fixes vs Breaking major updates vs Standard unapproved updates
+    sast_pending = []
     breaking_plans = []
     standard_plans = []
     findings_by_id = {f.id: f for f in (state.deduped_findings or state.findings)}
 
     for p in non_secret_pending:
         if p.id in coupled_plan_ids:
+            continue
+        if getattr(p, "action", None) == RemediationAction.CODE_FIX or "sast:" in str(p.target_package or "").lower():
+            sast_pending.append(p)
             continue
         cur_v = "0.0.0"
         for fid in p.finding_ids:
@@ -1518,6 +1577,27 @@ def _build_approval_groups(state: VulnFlowState) -> tuple[ApprovalGroup, ...]:
             breaking_plans.append(p)
         else:
             standard_plans.append(p)
+
+    if sast_pending:
+        sast_ids = tuple(p.id for p in sast_pending)
+        sast_pkgs = tuple(
+            sorted(dict.fromkeys(p.target_package or p.root_cause_id for p in sast_pending))
+        )
+        groups.append(
+            ApprovalGroup(
+                group_type="sast_code_fixes",
+                title="Source Code Security Fixes (SAST)",
+                description="AST/codemod and security patches (SQLi, XSS, unsafe APIs) modifying application source code.",
+                plans_count=len(sast_pending),
+                plan_ids=sast_ids,
+                target_packages=sast_pkgs,
+                cves_count=sum(len(p.finding_ids) for p in sast_pending),
+                risk_tier="review",
+                recommended_action="Review source-code diffs and authorize automated SAST branch remediation.",
+                cli_command=f"vulnflow approve --plan-id {','.join(sast_ids)} --resume --repo {repo}",
+                requires_human_review=True,
+            )
+        )
 
     if breaking_plans:
         b_ids = tuple(p.id for p in breaking_plans)

@@ -128,7 +128,7 @@ case "$ACTION" in
     fi
     echo -e "You can now run '${BOLD}vulnflow${RESET}' directly from any directory in your terminal!"
     echo -e "Try:"
-    echo -e "  ${CYAN}vulnflow scan --repo fake-vuln-repo --mode report${RESET}"
+    echo -e "  ${CYAN}vulnflow scan --repo ../test-vulnflow-repo --mode report${RESET}"
     echo -e "  ${CYAN}vulnflow serve${RESET}"
     echo -e "  ${CYAN}vulnflow --help${RESET}\n"
     exit 0

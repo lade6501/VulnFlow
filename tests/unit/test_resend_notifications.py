@@ -474,6 +474,7 @@ def test_split_github_actions_and_remote_api_workflow_dispatch(
     monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_REF", "main")
     monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_INCLUDE_INPUTS", "false")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_testtoken1234567890abcdefghijklmnop")
+    monkeypatch.delenv("VULNFLOW_NOTIFY_GROUP_EMAILS", raising=False)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
 
@@ -601,6 +602,7 @@ def test_approve_node_separates_previously_approved_from_auto_approved(
     monkeypatch.setenv("VULNFLOW_NOTIFY_EMAILS", "sec@acme.example")
     monkeypatch.setenv("VULNFLOW_APPROVAL_SIGNING_SECRET", "sep-hmac-secret")
     monkeypatch.setenv("VULNFLOW_NOTIFY_CHANNELS", "email")
+    monkeypatch.delenv("VULNFLOW_NOTIFY_GROUP_EMAILS", raising=False)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
 

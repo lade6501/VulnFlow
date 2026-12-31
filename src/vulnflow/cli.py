@@ -799,11 +799,11 @@ Governance & Approvals (approve):
   --reject                  Reject the remediation plan instead of approving
 
 Quick Recipes:
-  vulnflow scan --repo fake-vuln-repo --mode report
-  vulnflow scan --repo fake-vuln-repo --mode pr
-  vulnflow scan --repo fake-vuln-repo --mode pr --auto-approve
-  vulnflow report --repo fake-vuln-repo --format json -o audit.json
-  vulnflow approve --plan-id PLAN-SEC-FND-e750 --resume --repo fake-vuln-repo
+  vulnflow scan --repo ../test-vulnflow-repo --mode report
+  vulnflow scan --repo ../test-vulnflow-repo --mode pr
+  vulnflow scan --repo ../test-vulnflow-repo --mode pr --auto-approve
+  vulnflow report --repo ../test-vulnflow-repo --format json -o audit.json
+  vulnflow approve --plan-id PLAN-SEC-FND-e750 --resume --repo ../test-vulnflow-repo
   vulnflow serve
 """
 

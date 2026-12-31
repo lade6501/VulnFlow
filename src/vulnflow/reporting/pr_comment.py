@@ -41,15 +41,32 @@ def format_pr_body(
 
     if plan.evidence:
         body_lines.extend([
-            "### 🔍 Security Intelligence & Advisories",
+            "### 🔍 Security Intelligence, Codemods & Code Fixes",
         ])
         for ev in plan.evidence:
-            title = ev.get("title") or ev.get("id") or "Advisory"
-            cve = ev.get("cve", "CVE")
-            score = ev.get("cvss_score") or ev.get("score")
-            score_str = f" (CVSS {score})" if score else ""
-            desc = ev.get("description", "")
-            body_lines.append(f"- **{title}** [{cve}]{score_str}: {desc[:150]}...")
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "deterministic_codemod":
+                tools = ", ".join(ev.get("tools") or ["codemod"])
+                files = ", ".join(ev.get("modified_files") or [])
+                body_lines.append(f"- **Deterministic Codemod** (`{tools}`): {ev.get('rationale', '')} [{files}]")
+            elif ev_type in {"sast_code_fix", "code_refactor", "supervisor_remediation"}:
+                files = ", ".join(ev.get("modified_files") or ([ev["file"]] if ev.get("file") else []))
+                sym = ev.get("symbol") or ev.get("agent") or "source"
+                body_lines.append(f"- **Code Patch** (`{sym}` in `{files}`): {ev.get('rationale', '')}")
+            elif ev.get("rule_id") and not ev.get("title"):
+                cwes = ", ".join(ev.get("cwe") or [])
+                cwe_str = f" ({cwes})" if cwes else ""
+                loc = f"{ev.get('file_path')}:{ev.get('line')}" if ev.get("file_path") else ""
+                body_lines.append(f"- **SAST Finding `{ev.get('rule_id')}`**{cwe_str} `{loc}`: {str(ev.get('message', ''))[:150]}")
+            else:
+                title = ev.get("title") or ev.get("id") or "Advisory"
+                cve = ev.get("cve", "CVE")
+                score = ev.get("cvss_score") or ev.get("score")
+                score_str = f" (CVSS {score})" if score else ""
+                desc = ev.get("description", "")
+                body_lines.append(f"- **{title}** [{cve}]{score_str}: {desc[:150]}...")
         body_lines.append("")
 
     if ver:
@@ -112,24 +129,25 @@ def format_campaign_pr_body(
 
     body_lines.append("")
 
-    # Check for any code refactorings applied across plans
+    # Check for any code refactorings or codemods applied across plans
     refactors = [
         ev
         for p in plans
         for ev in (p.evidence or [])
-        if isinstance(ev, dict) and ev.get("type") == "code_refactor"
+        if isinstance(ev, dict)
+        and ev.get("type") in {"code_refactor", "deterministic_codemod", "sast_code_fix", "supervisor_remediation"}
     ]
     if refactors:
         body_lines.extend([
             "### 🛠️ Automated Code Refactorings Applied",
-            "VulnFlow FixerAgent automatically refactored application call sites to resolve breaking API changes:",
+            "VulnFlow automatically applied AST/codemod or agentic source-code patches:",
             "",
         ])
         for rf in refactors:
-            f_path = rf.get("file", "source file")
-            sym = rf.get("symbol", "API call")
-            rat = rf.get("rationale", "Updated for version compatibility")
-            body_lines.append(f"- **`{f_path}`**: Refactored `{sym}` — {rat}")
+            f_path = rf.get("file") or ", ".join(rf.get("modified_files") or ["source file"])
+            sym = rf.get("symbol") or ", ".join(rf.get("tools") or []) or rf.get("agent") or "API call"
+            rat = rf.get("rationale", "Updated for version compatibility or security remediation")
+            body_lines.append(f"- **`{f_path}`**: `{sym}` — {rat}")
         body_lines.append("")
 
     # Collapsible details per package

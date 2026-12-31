@@ -146,6 +146,17 @@ def validate_structured_output(
             tool_calls=last_msg.tool_calls,
         )
 
+    provider_name = (
+        client.get_provider_name().lower()
+        if hasattr(client, "get_provider_name")
+        else ""
+    )
+    active_model = str(model or getattr(client, "default_model", "") or "").lower()
+    if provider_name == "nvidia" and "nemotron" in active_model:
+        kwargs.setdefault("chat_template_kwargs", {"enable_thinking": False})
+        kwargs.setdefault("stream", False)
+    kwargs.setdefault("_structured_mode", True)
+
     last_error: Optional[str] = None
     request_messages: list[LLMMessage | dict[str, str]] = list(active_messages)
     attempts_made = 0
@@ -195,8 +206,12 @@ def validate_structured_output(
                 last_error,
             )
 
-            if hit_token_limit and not retry_on_length:
-                break
+            if hit_token_limit:
+                if not retry_on_length:
+                    break
+                cur_max = kwargs.get("max_tokens")
+                if isinstance(cur_max, int) and 0 < cur_max < 6000:
+                    kwargs["max_tokens"] = min(cur_max * 2, 6000)
 
             if attempts_made < attempt_limit:
                 # Retry from the original request without replaying malformed output.

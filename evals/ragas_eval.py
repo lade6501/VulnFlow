@@ -156,6 +156,7 @@ def build_ragas_samples(
     retriever: Optional[AdvisoryRetriever] = None,
     planner: Optional[PlannerAgent] = None,
     enable_llm: bool = False,
+    offline: Optional[bool] = None,
     limit: int = 5,
 ) -> List[RAGASSample]:
     """Run VulnFlow retrieval + planning to build RAGAS evaluation samples."""
@@ -163,6 +164,10 @@ def build_ragas_samples(
     active_planner = planner or PlannerAgent(
         enable_llm=enable_llm,
         enrichment_mode="all" if enable_llm else "off",
+    )
+    use_offline_retriever = (not enable_llm) if offline is None else bool(offline)
+    active_retriever = retriever or (
+        AdvisoryRetriever(offline=True) if use_offline_retriever else None
     )
 
     samples: List[RAGASSample] = []
@@ -175,8 +180,8 @@ def build_ragas_samples(
         gt_versions = [str(v) for v in case.get("ground_truth_fixed_versions", [])]
         gt_cves = [str(c) for c in case.get("ground_truth_cves", [cve])]
 
-        if retriever is not None:
-            chunks = retriever.search(query=f"{cve} {question}", package=pkg, ecosystem=eco, limit=limit)
+        if active_retriever is not None:
+            chunks = active_retriever.search(query=f"{cve} {question}", package=pkg, ecosystem=eco, limit=limit)
         else:
             chunks = advisory_search(query=f"{cve} {question}", package=pkg, ecosystem=eco, limit=limit)
 
