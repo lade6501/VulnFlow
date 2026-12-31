@@ -146,3 +146,5 @@ class ApprovalDecisionResponse(ApprovalApiModel):
     run_id: str | None = None
     terminal_status: str | None = None
     prs_opened: int | None = Field(default=None, ge=0)
+    resume_mode: str | None = None
+    workflow_dispatch: dict[str, Any] | None = None

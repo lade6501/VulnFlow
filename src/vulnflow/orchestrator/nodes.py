@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1613,6 +1614,11 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 git_server.git_checkout(base_branch, worktree)
 
         # SAST / code-level security remediation plans
+        sast_fix_started = time.monotonic()
+        try:
+            sast_llm_budget_s = float(os.getenv("VULNFLOW_SAST_LLM_BUDGET_SECONDS", "240"))
+        except ValueError:
+            sast_llm_budget_s = 240.0
         for p in code_fix_plans:
             branch_name = (
                 p.branch_name
@@ -1637,7 +1643,15 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                 {"branch": branch_name, "repo": state.repo_path, "action": "code_fix"},
             )
 
-            if default_fixer_agent.supervisor_enabled():
+            within_llm_budget = (time.monotonic() - sast_fix_started) < sast_llm_budget_s
+            if not within_llm_budget:
+                logger.warning(
+                    "SAST LLM budget (%.0fs) exhausted; running deterministic codemods only for %s",
+                    sast_llm_budget_s,
+                    p.id,
+                )
+
+            if within_llm_budget and default_fixer_agent.supervisor_enabled():
                 fix_result = default_fixer_agent.run_supervisor_remediation(
                     plan=p,
                     repo_path=worktree,
@@ -1652,6 +1666,7 @@ def _fix_checkout(state: VulnFlowState, repo_p: Path) -> VulnFlowState:
                     repo_path=worktree,
                     branch=branch_name,
                     ecosystem=state.ecosystem,
+                    allow_llm=within_llm_budget,
                 )
             if fix_result:
                 mod_files = fix_result.get("modified_files") or (

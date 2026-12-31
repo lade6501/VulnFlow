@@ -753,6 +753,7 @@ class FixerAgent:
         *,
         branch: str = "",
         ecosystem: str = "npm",
+        allow_llm: bool = True,
     ) -> dict[str, Any] | None:
         """
         Remediate a SAST vulnerability (e.g., SQL injection, XSS, unsafe deserialization).
@@ -800,7 +801,7 @@ class FixerAgent:
             return codemod_res
 
         # 2. AST-scoped LLM security patch fallback
-        if not file_paths or not (self.llm_client and hasattr(self.llm_client, "structured_complete")):
+        if not allow_llm or not file_paths or not (self.llm_client and hasattr(self.llm_client, "structured_complete")):
             return None
 
         rel_path = file_paths[0]
@@ -850,6 +851,7 @@ class FixerAgent:
                 messages=messages,
                 response_schema=CodeRefactorProposal,
                 temperature=0.0,
+                max_tokens=1200,
                 max_retries=1,
             )
             proposal = response.structured_data
@@ -894,7 +896,7 @@ class FixerAgent:
             plan.evidence.append(evidence)
             return evidence
         except (AttributeError, ValueError, TypeError, KeyError, OSError, RuntimeError, LLMError) as exc:
-            logger.debug("SAST LLM patch failed for %s: %s", rel_path, exc)
+            logger.warning("SAST LLM patch failed for %s: %s", rel_path, exc)
             return None
 
     def build_remediation_supervisor(

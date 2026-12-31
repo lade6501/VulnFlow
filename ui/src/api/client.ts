@@ -415,6 +415,17 @@ export async function logoutSsoSession(): Promise<void> {
   });
 }
 
+export interface WorkflowDispatchInfo {
+  status?: string;
+  status_code?: number;
+  reason?: string;
+  error?: string;
+  details?: string | null;
+  repository?: string;
+  workflow_id?: string;
+  ref?: string;
+}
+
 export async function submitPlanApproval(
   planId: string,
   approved: boolean,
@@ -423,7 +434,14 @@ export async function submitPlanApproval(
   reviewerGroup: string = 'security',
   repoPath?: string,
   apiToken?: string
-): Promise<{ ok: boolean; status: string; terminalStatus?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status: string;
+  terminalStatus?: string;
+  resumeMode?: string;
+  workflowDispatch?: WorkflowDispatchInfo | null;
+  error?: string;
+}> {
   const trimmedReason = reason.trim();
   if (!trimmedReason) {
     return { ok: false, status: 'validation_error', error: 'Approval or rejection message is required.' };
@@ -464,6 +482,8 @@ export async function submitPlanApproval(
       ok: res.ok,
       status: data.status || (res.status === 401 ? 'unauthorized' : res.status === 403 ? 'forbidden' : 'error'),
       terminalStatus: data.terminal_status,
+      resumeMode: data.resume_mode,
+      workflowDispatch: data.workflow_dispatch ?? null,
       error: detailError,
     };
   } catch (err) {
@@ -481,7 +501,15 @@ export async function submitBatchPlanApproval(
   repoPath?: string,
   runId?: string | null,
   apiToken?: string,
-): Promise<{ ok: boolean; status: string; count?: number; terminalStatus?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status: string;
+  count?: number;
+  terminalStatus?: string;
+  resumeMode?: string;
+  workflowDispatch?: WorkflowDispatchInfo | null;
+  error?: string;
+}> {
   const trimmedReason = reason.trim();
   if (!trimmedReason) {
     return { ok: false, status: 'validation_error', error: 'Approval or rejection message is required.' };
@@ -531,6 +559,8 @@ export async function submitBatchPlanApproval(
       status: res.ok ? aggregateStatus : (res.status === 401 ? 'unauthorized' : res.status === 403 ? 'forbidden' : 'error'),
       count: typeof data.count === 'number' ? data.count : planIds.length,
       terminalStatus: data.terminal_status,
+      resumeMode: data.resume_mode,
+      workflowDispatch: data.workflow_dispatch ?? null,
       error: detailError,
     };
   } catch (err) {

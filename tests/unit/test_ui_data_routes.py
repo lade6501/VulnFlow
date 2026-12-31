@@ -505,3 +505,47 @@ def test_metrics_count_fixer_audit_tokens_and_asgi_routes(monkeypatch: pytest.Mo
             )
         )
         assert sent[0]["status"] == 200
+
+
+def test_remote_repo_approval_surfaces_workflow_dispatch_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("VULNFLOW_GITHUB_RESUME_WORKFLOW", "vulnflow.yml")
+    monkeypatch.setattr(approvals.global_approval_gate, "record_decision", lambda **_kw: True)
+    monkeypatch.setattr(approvals.global_approval_gate, "get_resolution", lambda _pid: {"run_id": "RUN-ci-fail"})
+    monkeypatch.setattr(
+        approvals.github_mcp_bridge,
+        "trigger_workflow_dispatch",
+        lambda **_kw: {
+            "status": "failed",
+            "status_code": 403,
+            "error": "HTTP 403",
+            "details": "Resource not accessible by integration",
+            "repository": "vishal-lade/test-vulnflow-repo",
+        },
+    )
+    audit_events: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        approvals.audit_logger,
+        "log",
+        lambda **kw: audit_events.append((kw["run_id"], kw["event_type"], kw["payload"])),
+    )
+
+    with caplog.at_level("WARNING", logger="vulnflow.api.approvals"):
+        res = approvals.submit_approval(
+            plan_id="PLAN-remote-fail",
+            approved=True,
+            reviewer="lead@corp.internal",
+            reviewer_group="security",
+            reason="Approved in UI",
+            repo_path="vishal-lade/test-vulnflow-repo",
+            resume=True,
+        )
+
+    assert res.terminal_status == "approved_awaiting_ci"
+    assert res.resume_mode == "github_workflow_dispatch_failed"
+    assert res.workflow_dispatch is not None
+    assert res.workflow_dispatch["error"] == "HTTP 403"
+    assert res.workflow_dispatch["details"] == "Resource not accessible by integration"
+    assert "GitHub Actions workflow_dispatch did not start" in caplog.text
+    assert any(ev[1] == "CI_WORKFLOW_DISPATCH_FAILED" for ev in audit_events)

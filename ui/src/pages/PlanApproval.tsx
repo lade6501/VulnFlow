@@ -16,6 +16,7 @@ import {
   verifyEmailOtp,
   type ApprovalQueue,
   type PendingApprovalItem,
+  type WorkflowDispatchInfo,
 } from '../api/client';
 import { queryKeys } from '../api/queryClient';
 import { PageHeader, PaginationBar, RefreshButton } from '../components/Dashboard';
@@ -262,10 +263,59 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
   });
 
   useEffect(() => {
-    if (!message) return undefined;
+    if (!message || message.type === 'danger') return undefined;
     const timer = window.setTimeout(() => setMessage(null), 6000);
     return () => window.clearTimeout(timer);
   }, [message]);
+
+  const formatCiOutcomeNotice = (
+    subjectLabel: string,
+    result: {
+      ok: boolean;
+      status: string;
+      terminalStatus?: string;
+      resumeMode?: string;
+      workflowDispatch?: WorkflowDispatchInfo | null;
+      error?: string;
+    },
+    approved: boolean,
+    reviewerGroup: string,
+  ): { text: string; type: 'success' | 'danger' } => {
+    if (result.status === 'unauthorized') {
+      return { text: result.error || 'SSO sign-in is required to record a decision.', type: 'danger' };
+    }
+    if (result.status === 'forbidden') {
+      return {
+        text: result.error || 'Your authenticated account is not an authorized approver for this group.',
+        type: 'danger',
+      };
+    }
+    if (!result.ok) {
+      return { text: result.error || `Decision for ${subjectLabel} could not be recorded.`, type: 'danger' };
+    }
+    if (result.status === 'pending') {
+      return {
+        text: `${reviewerGroup} approval recorded for ${subjectLabel}; additional groups are still pending.`,
+        type: 'success',
+      };
+    }
+    if (!approved) {
+      return { text: `${subjectLabel} rejected. Policy block enforced.`, type: 'success' };
+    }
+    if (result.terminalStatus === 'approved_awaiting_ci') {
+      const wd = result.workflowDispatch;
+      const reasonParts = [wd?.error || wd?.reason, wd?.details].filter(Boolean);
+      const reasonText = reasonParts.length > 0 ? reasonParts.join(' — ') : (result.resumeMode || 'GitHub Actions dispatch did not run');
+      return {
+        text: `${subjectLabel} approved, but GitHub Actions did not start (${reasonText}). Check server logs or GITHUB_TOKEN / VULNFLOW_GITHUB_RESUME_WORKFLOW.`,
+        type: 'danger',
+      };
+    }
+    return {
+      text: `${subjectLabel} approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`,
+      type: 'success',
+    };
+  };
 
   const handleSendOtp = async () => {
     const res = await sendEmailOtp(otpEmail.trim());
@@ -360,18 +410,9 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         runId: runId ?? undefined,
       });
 
-      setMessage({
-        text: result.status === 'unauthorized'
-          ? (result.error || 'SSO sign-in is required to record a decision.')
-          : result.status === 'forbidden'
-            ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
-            : !result.ok
-              ? (result.error || `Bundle decision for ${planIds.length} plans could not be recorded.`)
-              : approved
-                ? `Coupled bundle (${planIds.length} plans) approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`
-                : `Coupled bundle (${planIds.length} plans) rejected.`,
-        type: result.ok ? 'success' : 'danger',
-      });
+      setMessage(
+        formatCiOutcomeNotice(`Coupled bundle (${planIds.length} plans)`, result, approved, reviewerGroup),
+      );
       if (result.ok) {
         setDecisionMessages((prev) => {
           const next = { ...prev };
@@ -418,20 +459,7 @@ export const PlanApproval: React.FC<PlanApprovalProps> = ({ queue, refreshing, f
         repoPath: plan.repo === 'workspace' ? '.' : plan.repo,
       });
 
-      setMessage({
-        text: result.status === 'unauthorized'
-          ? (result.error || 'SSO sign-in is required to record a decision.')
-          : result.status === 'forbidden'
-            ? (result.error || 'Your authenticated account is not an authorized approver for this group.')
-          : !result.ok
-          ? (result.error || `Decision for ${plan.id} could not be recorded.`)
-          : result.status === 'pending'
-            ? `${reviewerGroup} approval recorded for ${plan.id}; additional groups are still pending.`
-            : approved
-              ? `Plan ${plan.id} approved.${result.terminalStatus ? ` Workflow status: ${result.terminalStatus}.` : ''}`
-              : `Plan ${plan.id} rejected. Policy block enforced.`,
-        type: result.ok ? 'success' : 'danger',
-      });
+      setMessage(formatCiOutcomeNotice(`Plan ${plan.id}`, result, approved, reviewerGroup));
       if (result.ok) {
         setDecisionMessages((prev) => {
           const next = { ...prev };

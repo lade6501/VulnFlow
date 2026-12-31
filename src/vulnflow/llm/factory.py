@@ -57,7 +57,7 @@ ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, str]] = {
     "nvidia": {
         "triage": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "planner": "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "fixer": "qwen/qwen2.5-coder-32b-instruct",
+        "fixer": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "rootcause": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "verifier": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "explainer": "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -93,6 +93,7 @@ ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, str]] = {
 }
 
 KNOWN_ROLES = ("triage", "planner", "fixer", "rootcause", "verifier", "explainer", "default")
+_UNAVAILABLE_MODELS: set[tuple[str, str]] = set()
 
 
 class GuardedRecorderClient(LLMClient):
@@ -179,6 +180,17 @@ class GuardedRecorderClient(LLMClient):
 
         # 3. Call underlying provider client with bounded rate-limit/timeout retries
         # and automatic safe fallback to the provider default model if a role model is unavailable.
+        provider_name = self.get_provider_name().lower()
+        fallback_model = ROLE_MODEL_DEFAULTS.get(provider_name, {}).get("default")
+        if (
+            fallback_model
+            and active_model != fallback_model
+            and (provider_name, active_model) in _UNAVAILABLE_MODELS
+        ):
+            fallback_from = active_model
+            used_model = fallback_model
+            active_model = fallback_model
+
         try:
             response = self.inner_client.complete_with_retry(
                 messages=messages,
@@ -188,8 +200,6 @@ class GuardedRecorderClient(LLMClient):
                 **kwargs,
             )
         except LLMError as exc:
-            provider_name = self.get_provider_name().lower()
-            fallback_model = ROLE_MODEL_DEFAULTS.get(provider_name, {}).get("default")
             err_lower = str(exc).lower()
             is_model_missing = (
                 getattr(exc, "status_code", None) in {404, 410}
@@ -202,6 +212,7 @@ class GuardedRecorderClient(LLMClient):
                 or "deprecated" in err_lower
             )
             if fallback_model and active_model != fallback_model and is_model_missing:
+                _UNAVAILABLE_MODELS.add((provider_name, active_model))
                 logger.warning(
                     "Role model '%s' unavailable on %s (%s); falling back to '%s'",
                     active_model,

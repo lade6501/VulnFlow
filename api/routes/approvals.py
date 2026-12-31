@@ -1036,6 +1036,26 @@ def _resume_after_approval(
             )
             dispatch_status = str(workflow_dispatch.get("status") or "")
             if dispatch_status == "dispatched":
+                logger.info(
+                    "Triggered GitHub Actions workflow %s on %s/%s (ref=%s) for plan(s) %s",
+                    workflow_id,
+                    owner,
+                    repo_name,
+                    ref,
+                    ",".join(plan_ids),
+                )
+                audit_logger.log(
+                    run_id=target_run_id or "approval_system",
+                    event_type="CI_WORKFLOW_DISPATCHED",
+                    actor="api.approvals",
+                    payload={
+                        "repo": effective_repo,
+                        "plan_ids": plan_ids,
+                        "workflow_id": workflow_id,
+                        "ref": ref,
+                        "workflow_dispatch": workflow_dispatch,
+                    },
+                )
                 return {
                     "run_id": target_run_id,
                     "terminal_status": "ci_resume_dispatched",
@@ -1051,6 +1071,18 @@ def _resume_after_approval(
                 ref,
                 workflow_dispatch,
             )
+            audit_logger.log(
+                run_id=target_run_id or "approval_system",
+                event_type="CI_WORKFLOW_DISPATCH_FAILED",
+                actor="api.approvals",
+                payload={
+                    "repo": effective_repo,
+                    "plan_ids": plan_ids,
+                    "workflow_id": workflow_id,
+                    "ref": ref,
+                    "workflow_dispatch": workflow_dispatch,
+                },
+            )
             return {
                 "run_id": target_run_id,
                 "terminal_status": "approved_awaiting_ci",
@@ -1062,16 +1094,39 @@ def _resume_after_approval(
                 ),
                 "workflow_dispatch": workflow_dispatch,
             }
+        logger.warning(
+            "GitHub Actions resume deferred for %s (plan_ids=%s): VULNFLOW_GITHUB_RESUME_WORKFLOW is not set",
+            effective_repo,
+            ",".join(plan_ids),
+        )
+        audit_logger.log(
+            run_id=target_run_id or "approval_system",
+            event_type="CI_WORKFLOW_DISPATCH_FAILED",
+            actor="api.approvals",
+            payload={
+                "repo": effective_repo,
+                "plan_ids": plan_ids,
+                "reason": "missing_resume_workflow_env",
+            },
+        )
         return {
             "run_id": target_run_id,
             "terminal_status": "approved_awaiting_ci",
             "prs_opened": 0,
             "resume_mode": "deferred_to_ci",
-            "workflow_dispatch": None,
+            "workflow_dispatch": {
+                "status": "unconfigured",
+                "reason": "missing_resume_workflow_env",
+            },
         }
 
     saved_state = load_run_state(repo_path=effective_repo, run_id=target_run_id)
     if not saved_state:
+        logger.warning(
+            "Local approval resume skipped: no paused run state found for repo=%s run_id=%s",
+            effective_repo,
+            target_run_id,
+        )
         return {
             "run_id": target_run_id,
             "terminal_status": None,
@@ -1129,6 +1184,8 @@ def submit_approval(
     run_id: str | None = None
     terminal_status: str | None = None
     prs_opened: int | None = None
+    resume_mode: str | None = None
+    workflow_dispatch: dict[str, Any] | None = None
 
     if aggregate_approved and resume:
         resumed = _resume_after_approval(
@@ -1138,6 +1195,8 @@ def submit_approval(
         run_id = resumed["run_id"]
         terminal_status = resumed["terminal_status"]
         prs_opened = resumed["prs_opened"]
+        resume_mode = resumed.get("resume_mode")
+        workflow_dispatch = resumed.get("workflow_dispatch")
 
     return ApprovalDecisionResponse(
         plan_id=plan_id,
@@ -1149,6 +1208,8 @@ def submit_approval(
         run_id=run_id,
         terminal_status=terminal_status,
         prs_opened=prs_opened,
+        resume_mode=resume_mode,
+        workflow_dispatch=workflow_dispatch,
     )
 
 

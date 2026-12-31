@@ -87,7 +87,7 @@ def test_role_based_model_routing_and_fallback(monkeypatch: pytest.MonkeyPatch) 
     table = get_role_routing_table("nvidia")
     assert table["triage"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
     assert table["planner"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
-    assert table["fixer"]["model"] == "qwen/qwen2.5-coder-32b-instruct"
+    assert table["fixer"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
 
     monkeypatch.setenv("VULNFLOW_LLM_MODEL_FIXER", "custom/fixer-model")
     fixer_client = create_llm_client(role="fixer", provider="nvidia", api_key="test")
